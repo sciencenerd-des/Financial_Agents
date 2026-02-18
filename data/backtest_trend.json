@@ -1,0 +1,12 @@
+{
+  "strategy": "sample_trend_following",
+  "total_trades": 0,
+  "winning_trades": 0,
+  "losing_trades": 0,
+  "win_rate": 0,
+  "total_pnl": 0,
+  "avg_pnl_per_trade": 0,
+  "max_drawdown": 0,
+  "sharpe_ratio": 0,
+  "trades": []
+}
