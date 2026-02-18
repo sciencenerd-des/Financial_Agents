@@ -1,0 +1,142 @@
+services:
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: financial_agents
+    ports:
+      - "5432:5432"
+    volumes:
+      - timescaledb_data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  gateway:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: uvicorn gateway.main:app --host 0.0.0.0 --port 8000
+    env_file:
+      - ../.env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@timescaledb:5432/financial_agents
+      USE_SQL_WORKFLOW_REPO: "true"
+      STREAM_BACKEND: redis_streams
+    ports:
+      - "8000:8000"
+    volumes:
+      - ../gateway:/app/gateway:ro
+      - ../agents:/app/agents:ro
+      - ../shared:/app/shared:ro
+      - ../workflows:/app/workflows:ro
+    depends_on:
+      - redis
+      - timescaledb
+
+  perception:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: uvicorn agents.perception.main:app --host 0.0.0.0 --port 8001
+    env_file:
+      - ../.env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      STREAM_BACKEND: redis_streams
+    ports:
+      - "8001:8001"
+    depends_on:
+      - redis
+
+  drafting:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: uvicorn agents.drafting.main:app --host 0.0.0.0 --port 8002
+    env_file:
+      - ../.env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      STREAM_BACKEND: redis_streams
+    ports:
+      - "8002:8002"
+    depends_on:
+      - redis
+
+  verification:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: uvicorn agents.verification.main:app --host 0.0.0.0 --port 8003
+    env_file:
+      - ../.env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      STREAM_BACKEND: redis_streams
+    ports:
+      - "8003:8003"
+    depends_on:
+      - redis
+
+  orchestrator:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: uvicorn agents.orchestrator.main:app --host 0.0.0.0 --port 8004
+    env_file:
+      - ../.env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@timescaledb:5432/financial_agents
+      USE_SQL_WORKFLOW_REPO: "true"
+      STREAM_BACKEND: redis_streams
+    ports:
+      - "8004:8004"
+    volumes:
+      - ../agents:/app/agents:ro
+      - ../shared:/app/shared:ro
+      - ../workflows:/app/workflows:ro
+    depends_on:
+      - redis
+      - timescaledb
+
+  translation:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: uvicorn agents.translation.main:app --host 0.0.0.0 --port 8005
+    env_file:
+      - ../.env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      STREAM_BACKEND: redis_streams
+    ports:
+      - "8005:8005"
+    depends_on:
+      - redis
+
+  prometheus:
+    image: prom/prometheus:latest
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - gateway
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+
+volumes:
+  timescaledb_data:

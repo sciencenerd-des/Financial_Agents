@@ -1,0 +1,32 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: gateway
+    static_configs:
+      - targets: ["gateway:8000"]
+
+  - job_name: perception
+    metrics_path: /healthz
+    static_configs:
+      - targets: ["perception:8001"]
+
+  - job_name: drafting
+    metrics_path: /healthz
+    static_configs:
+      - targets: ["drafting:8002"]
+
+  - job_name: verification
+    metrics_path: /healthz
+    static_configs:
+      - targets: ["verification:8003"]
+
+  - job_name: orchestrator
+    metrics_path: /healthz
+    static_configs:
+      - targets: ["orchestrator:8004"]
+
+  - job_name: translation
+    metrics_path: /healthz
+    static_configs:
+      - targets: ["translation:8005"]
