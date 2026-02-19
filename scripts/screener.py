@@ -30,11 +30,35 @@ load_dotenv()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_USER_ID = os.getenv("TELEGRAM_USER_ID")
 
-# Symbols to scan
+# Symbols to scan - now using global market symbols
+from market_symbols import get_premarket_research_symbols, get_trading_symbols, MarketRegion
+
+# Primary scanning symbols (India trading + Global research)
 SCAN_SYMBOLS = {
     'NIFTY': '^NSEI',
     'BANKNIFTY': '^NSEBANK',
-    'FINNIFTY': 'NIFTY_FIN_SERVICE.NS'
+    'FINNIFTY': 'NIFTY_FIN_SERVICE.NS',
+    'SENSEX': '^BSESN',
+}
+
+# Extended symbol list for comprehensive research
+EXTENDED_SYMBOLS = {
+    # India
+    'NIFTY_IT': '^CNXIT',
+    'NIFTY_PHARMA': '^CNXPHARMA',
+    'NIFTY_AUTO': '^CNXAUTO',
+    'INDIA_VIX': 'INDIAVIX.NS',
+    # US
+    'SPX': '^GSPC',
+    'NDX': '^NDX',
+    'VIX': '^VIX',
+    # Europe
+    'EUROSTOXX50': '^STOXX50E',
+    'FTSE100': '^FTSE',
+    'DAX': '^GDAXI',
+    # Asia
+    'NIKKEI': '^N225',
+    'HANG_SENG': '^HSI',
 }
 
 # Scan intervals (minutes)

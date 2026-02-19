@@ -181,6 +181,7 @@ class PreMarketDataAggregator:
             Dictionary mapping index to PreMarketMetrics
         """
         if indices is None:
+            # Default to main Indian indices for trading
             indices = ["NIFTY", "BANKNIFTY"]
         
         results = {}
