@@ -3,15 +3,20 @@
 END OF DAY POSITION CLOSER
 Automatically closes ALL positions at 3:15 PM IST
 MUST run before market close (3:30 PM)
+Uses UnifiedTradeManager for data synchronization
 """
 
 import asyncio
-import sqlite3
 import json
 import httpx
 from datetime import datetime, time
 from pathlib import Path
 import os
+import sys
+
+# Add scripts directory to path for imports
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from unified_trade_manager import UnifiedTradeManager
 
 DB_PATH = Path(os.getenv('TRADE_DB_PATH', 'data/trading.db'))
 STATE_PATH = Path(os.getenv('TRADE_STATE_FILE', 'data/paper_trading_state.json'))
@@ -22,10 +27,14 @@ class EndOfDayCloser:
     def __init__(self):
         self.db_path = DB_PATH
         self.state_path = STATE_PATH
+        # Initialize unified trade manager
+        self.trade_manager = UnifiedTradeManager(
+            db_path=str(DB_PATH),
+            state_path=str(STATE_PATH)
+        )
         
     async def get_market_price(self, symbol: str) -> float:
         """Get current market price - in paper trading, use mock"""
-        # TODO: Replace with actual market data API
         mock_prices = {
             'NIFTY': 22450.0,
             'BANKNIFTY': 47800.0,
@@ -34,60 +43,36 @@ class EndOfDayCloser:
         return mock_prices.get(symbol, 22000.0)
     
     async def close_all_positions(self) -> dict:
-        """Close all open positions at market price"""
-        if not self.db_path.exists():
-            return {'closed': 0, 'pnl': 0, 'error': 'No database'}
-        
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
-        # Get all open positions
-        cursor.execute("""
-            SELECT order_id, symbol, entry_price, quantity, entry_time
-            FROM trades WHERE status = 'OPEN'
-        """)
-        
-        positions = cursor.fetchall()
+        """Close all open positions at market price using unified manager"""
+        # Get open positions from unified manager (source of truth)
+        positions = self.trade_manager.get_open_trades()
         
         if not positions:
-            conn.close()
             return {'closed': 0, 'pnl': 0, 'message': 'No open positions'}
         
         now = datetime.now()
         total_pnl = 0
         closed_count = 0
         
-        for pos in positions:
-            order_id, symbol, entry_price, qty, entry_time = pos
-            
+        for trade in positions:
             # Get exit price
-            exit_price = await self.get_market_price(symbol)
-            pnl = (exit_price - entry_price) * qty
+            exit_price = await self.get_market_price(trade.symbol)
+            pnl = (exit_price - trade.entry_price) * trade.quantity
             total_pnl += pnl
             closed_count += 1
             
-            # Update trade record
-            cursor.execute("""
-                UPDATE trades 
-                SET status = 'CLOSED',
-                    exit_price = ?,
-                    exit_time = ?,
-                    pnl = ?,
-                    exit_reason = 'END_OF_DAY_MANDATORY'
-                WHERE order_id = ?
-            """, (exit_price, now.isoformat(), pnl, order_id))
-        
-        conn.commit()
-        conn.close()
-        
-        # Clear state file
-        if self.state_path.exists():
-            with open(self.state_path, 'r') as f:
-                state = json.load(f)
-            state['trades'] = []
-            state['saved_at'] = now.isoformat()
-            with open(self.state_path, 'w') as f:
-                json.dump(state, f, indent=2)
+            # Close trade using unified manager (syncs to both DB and JSON)
+            success = self.trade_manager.close_trade(
+                trade_id=trade.id,
+                exit_price=exit_price,
+                exit_time=now,
+                pnl=pnl
+            )
+            
+            if success:
+                print(f"   ✅ Closed {trade.symbol}: P&L ₹{pnl:,.2f}")
+            else:
+                print(f"   ⚠️  Failed to close {trade.symbol}")
         
         return {
             'closed': closed_count,

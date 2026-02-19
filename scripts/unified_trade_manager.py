@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""
+Unified Trade Data Manager
+Synchronizes trades between SQLite database and JSON state file
+Ensures both stores are always consistent
+"""
+
+import json
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Any
+from dataclasses import dataclass, asdict
+import logging
+
+logger = logging.getLogger(__name__)
+
+@dataclass
+class Trade:
+    id: str
+    symbol: str
+    strategy: str
+    entry_price: float
+    quantity: int
+    status: str  # 'OPEN' or 'CLOSED'
+    entry_time: datetime
+    exit_price: Optional[float] = None
+    exit_time: Optional[datetime] = None
+    pnl: Optional[float] = None
+    confidence: Optional[float] = None
+    max_loss: Optional[float] = None
+    expected_return: Optional[float] = None
+    margin: Optional[float] = None
+
+
+class UnifiedTradeManager:
+    """
+    Manages trade data across both SQLite and JSON stores.
+    Automatically keeps both synchronized.
+    """
+    
+    def __init__(self, 
+                 db_path: str = 'data/trading.db',
+                 state_path: str = 'data/paper_trading_state.json',
+                 capital: float = 100000):
+        self.db_path = Path(db_path)
+        self.state_path = Path(state_path)
+        self.capital = capital
+        self._ensure_db_exists()
+    
+    def _ensure_db_exists(self):
+        """Ensure database and tables exist"""
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS trades (
+                id TEXT PRIMARY KEY,
+                order_id TEXT,
+                symbol TEXT,
+                strategy TEXT,
+                entry_price REAL,
+                exit_price REAL,
+                quantity INTEGER,
+                entry_time TEXT,
+                exit_time TEXT,
+                pnl REAL,
+                status TEXT,
+                confidence REAL,
+                max_loss REAL,
+                expected_return REAL,
+                margin REAL
+            )
+        ''')
+        
+        conn.commit()
+        conn.close()
+    
+    # ==================== ADD TRADE ====================
+    
+    def add_trade(self, trade: Trade) -> bool:
+        """Add a new trade to both stores"""
+        try:
+            # Add to SQLite
+            self._add_to_db(trade)
+            
+            # Add to JSON state
+            self._add_to_json(trade)
+            
+            logger.info(f"Trade {trade.id} added to both stores")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to add trade {trade.id}: {e}")
+            return False
+    
+    def _add_to_db(self, trade: Trade):
+        """Add trade to SQLite database"""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        cursor.execute('''
+            INSERT INTO trades 
+            (id, order_id, symbol, strategy, entry_price, quantity, entry_time, 
+             status, confidence, max_loss, expected_return, margin)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            trade.id,
+            trade.id,  # order_id same as id for now
+            trade.symbol,
+            trade.strategy,
+            trade.entry_price,
+            trade.quantity,
+            trade.entry_time.isoformat(),
+            trade.status,
+            trade.confidence,
+            trade.max_loss,
+            trade.expected_return,
+            trade.margin
+        ))
+        
+        conn.commit()
+        conn.close()
+    
+    def _add_to_json(self, trade: Trade):
+        """Add trade to JSON state file"""
+        state = self._load_json_state()
+        
+        trade_dict = {
+            'order_id': trade.id,
+            'symbol': trade.symbol,
+            'strategy': trade.strategy,
+            'entry_price': trade.entry_price,
+            'quantity': trade.quantity,
+            'status': trade.status,
+            'timestamp': trade.entry_time.isoformat(),
+            'pnl': trade.pnl,
+            'confidence': trade.confidence,
+            'max_loss': trade.max_loss,
+            'expected_return': trade.expected_return,
+            'margin': trade.margin
+        }
+        
+        state['trades'].append(trade_dict)
+        state['saved_at'] = datetime.now().isoformat()
+        
+        self._save_json_state(state)
+    
+    # ==================== CLOSE TRADE ====================
+    
+    def close_trade(self, trade_id: str, exit_price: float, 
+                    exit_time: datetime = None, pnl: float = None) -> bool:
+        """Close a trade in both stores"""
+        if exit_time is None:
+            exit_time = datetime.now()
+        
+        try:
+            # Close in SQLite
+            self._close_in_db(trade_id, exit_price, exit_time, pnl)
+            
+            # Close in JSON
+            self._close_in_json(trade_id, exit_price, exit_time, pnl)
+            
+            logger.info(f"Trade {trade_id} closed in both stores")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to close trade {trade_id}: {e}")
+            return False
+    
+    def _close_in_db(self, trade_id: str, exit_price: float, 
+                     exit_time: datetime, pnl: float):
+        """Close trade in SQLite"""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        cursor.execute('''
+            UPDATE trades 
+            SET status = 'CLOSED', 
+                exit_price = ?, 
+                exit_time = ?, 
+                pnl = ?
+            WHERE id = ? AND status = 'OPEN'
+        ''', (exit_price, exit_time.isoformat(), pnl, trade_id))
+        
+        conn.commit()
+        conn.close()
+    
+    def _close_in_json(self, trade_id: str, exit_price: float,
+                       exit_time: datetime, pnl: float):
+        """Close trade in JSON"""
+        state = self._load_json_state()
+        
+        for trade in state['trades']:
+            if trade.get('order_id') == trade_id and trade.get('status') == 'OPEN':
+                trade['status'] = 'CLOSED'
+                trade['exit_price'] = exit_price
+                trade['exit_time'] = exit_time.isoformat()
+                trade['pnl'] = pnl
+                break
+        
+        state['saved_at'] = datetime.now().isoformat()
+        self._save_json_state(state)
+    
+    # ==================== GET TRADES ====================
+    
+    def get_open_trades(self) -> List[Trade]:
+        """Get all open trades (from DB, source of truth)"""
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        
+        cursor.execute("SELECT * FROM trades WHERE status = 'OPEN'")
+        rows = cursor.fetchall()
+        conn.close()
+        
+        return [self._row_to_trade(row) for row in rows]
+    
+    def get_closed_trades(self, limit: int = 100) -> List[Trade]:
+        """Get closed trades"""
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        
+        cursor.execute(
+            "SELECT * FROM trades WHERE status = 'CLOSED' ORDER BY exit_time DESC LIMIT ?",
+            (limit,)
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        
+        return [self._row_to_trade(row) for row in rows]
+    
+    def get_all_trades(self) -> List[Trade]:
+        """Get all trades"""
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        
+        cursor.execute("SELECT * FROM trades ORDER BY entry_time DESC")
+        rows = cursor.fetchall()
+        conn.close()
+        
+        return [self._row_to_trade(row) for row in rows]
+    
+    def _row_to_trade(self, row: sqlite3.Row) -> Trade:
+        """Convert DB row to Trade object"""
+        return Trade(
+            id=row['id'],
+            symbol=row['symbol'],
+            strategy=row['strategy'],
+            entry_price=row['entry_price'],
+            quantity=row['quantity'],
+            status=row['status'],
+            entry_time=datetime.fromisoformat(row['entry_time']) if row['entry_time'] else None,
+            exit_price=row['exit_price'],
+            exit_time=datetime.fromisoformat(row['exit_time']) if row['exit_time'] else None,
+            pnl=row['pnl'],
+            confidence=row['confidence'],
+            max_loss=row['max_loss'],
+            expected_return=row['expected_return'],
+            margin=row['margin']
+        )
+    
+    # ==================== SYNC OPERATIONS ====================
+    
+    def sync_json_to_db(self) -> bool:
+        """
+        Sync JSON state to database (use when JSON is source of truth)
+        """
+        try:
+            state = self._load_json_state()
+            json_trades = state.get('trades', [])
+            
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            
+            # Clear existing open trades from DB
+            cursor.execute("DELETE FROM trades WHERE status = 'OPEN'")
+            
+            # Re-insert from JSON
+            for t in json_trades:
+                if t.get('status') == 'OPEN':
+                    cursor.execute('''
+                        INSERT OR REPLACE INTO trades 
+                        (id, order_id, symbol, strategy, entry_price, quantity, 
+                         entry_time, status, confidence, max_loss, expected_return, margin)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ''', (
+                        t.get('order_id'),
+                        t.get('order_id'),
+                        t.get('symbol'),
+                        t.get('strategy'),
+                        t.get('entry_price'),
+                        t.get('quantity'),
+                        t.get('timestamp'),
+                        t.get('status'),
+                        t.get('confidence'),
+                        t.get('max_loss'),
+                        t.get('expected_return'),
+                        t.get('margin')
+                    ))
+            
+            conn.commit()
+            conn.close()
+            
+            logger.info(f"Synced {len(json_trades)} trades from JSON to DB")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to sync JSON to DB: {e}")
+            return False
+    
+    def sync_db_to_json(self) -> bool:
+        """
+        Sync database to JSON state (use when DB is source of truth)
+        """
+        try:
+            trades = self.get_all_trades()
+            
+            state = {
+                'capital': self.capital,
+                'trades': [
+                    {
+                        'order_id': t.id,
+                        'symbol': t.symbol,
+                        'strategy': t.strategy,
+                        'entry_price': t.entry_price,
+                        'quantity': t.quantity,
+                        'status': t.status,
+                        'timestamp': t.entry_time.isoformat() if t.entry_time else None,
+                        'exit_price': t.exit_price,
+                        'exit_time': t.exit_time.isoformat() if t.exit_time else None,
+                        'pnl': t.pnl,
+                        'confidence': t.confidence,
+                        'max_loss': t.max_loss,
+                        'expected_return': t.expected_return,
+                        'margin': t.margin
+                    }
+                    for t in trades
+                ],
+                'saved_at': datetime.now().isoformat()
+            }
+            
+            self._save_json_state(state)
+            logger.info(f"Synced {len(trades)} trades from DB to JSON")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to sync DB to JSON: {e}")
+            return False
+    
+    def full_sync(self, source_of_truth: str = 'db') -> bool:
+        """
+        Full synchronization between stores
+        source_of_truth: 'db' or 'json' - which store to treat as canonical
+        """
+        if source_of_truth == 'db':
+            return self.sync_db_to_json()
+        else:
+            return self.sync_json_to_db()
+    
+    def clear_all(self) -> bool:
+        """Clear all trades from both stores"""
+        try:
+            # Clear DB
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM trades")
+            conn.commit()
+            conn.close()
+            
+            # Clear JSON
+            state = {
+                'capital': self.capital,
+                'trades': [],
+                'saved_at': datetime.now().isoformat()
+            }
+            self._save_json_state(state)
+            
+            logger.info("Cleared all trades from both stores")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to clear all trades: {e}")
+            return False
+    
+    # ==================== JSON HELPERS ====================
+    
+    def _load_json_state(self) -> Dict:
+        """Load JSON state file"""
+        if not self.state_path.exists():
+            return {'capital': self.capital, 'trades': [], 'saved_at': None}
+        
+        with open(self.state_path, 'r') as f:
+            return json.load(f)
+    
+    def _save_json_state(self, state: Dict):
+        """Save JSON state file"""
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.state_path, 'w') as f:
+            json.dump(state, f, indent=2)
+    
+    # ==================== STATS ====================
+    
+    def get_stats(self) -> Dict[str, Any]:
+        """Get trading statistics"""
+        trades = self.get_all_trades()
+        open_trades = [t for t in trades if t.status == 'OPEN']
+        closed_trades = [t for t in trades if t.status == 'CLOSED']
+        
+        realized_pnl = sum(t.pnl for t in closed_trades if t.pnl)
+        winning_trades = sum(1 for t in closed_trades if t.pnl and t.pnl > 0)
+        losing_trades = len(closed_trades) - winning_trades
+        
+        return {
+            'total_trades': len(trades),
+            'open_positions': len(open_trades),
+            'closed_trades': len(closed_trades),
+            'realized_pnl': realized_pnl,
+            'winning_trades': winning_trades,
+            'losing_trades': losing_trades,
+            'win_rate': (winning_trades / len(closed_trades) * 100) if closed_trades else 0
+        }
+
+
+# ==================== CLI INTERFACE ====================
+
+if __name__ == '__main__':
+    import argparse
+    
+    parser = argparse.ArgumentParser(description='Unified Trade Data Manager')
+    parser.add_argument('--sync', choices=['db-to-json', 'json-to-db', 'auto'],
+                       help='Synchronize data stores')
+    parser.add_argument('--clear', action='store_true',
+                       help='Clear all trades')
+    parser.add_argument('--stats', action='store_true',
+                       help='Show trading statistics')
+    parser.add_argument('--db-path', default='data/trading.db',
+                       help='Path to SQLite database')
+    parser.add_argument('--state-path', default='data/paper_trading_state.json',
+                       help='Path to JSON state file')
+    
+    args = parser.parse_args()
+    
+    manager = UnifiedTradeManager(
+        db_path=args.db_path,
+        state_path=args.state_path
+    )
+    
+    if args.clear:
+        if manager.clear_all():
+            print("✅ All trades cleared from both stores")
+        else:
+            print("❌ Failed to clear trades")
+    
+    elif args.sync == 'db-to-json':
+        if manager.sync_db_to_json():
+            print("✅ Synced DB → JSON")
+        else:
+            print("❌ Sync failed")
+    
+    elif args.sync == 'json-to-db':
+        if manager.sync_json_to_db():
+            print("✅ Synced JSON → DB")
+        else:
+            print("❌ Sync failed")
+    
+    elif args.sync == 'auto':
+        # Auto-detect which store has more recent data
+        db_count = len(manager.get_all_trades())
+        json_count = len(manager._load_json_state().get('trades', []))
+        
+        if db_count >= json_count:
+            print(f"DB has {db_count} trades, JSON has {json_count}. Syncing DB → JSON")
+            manager.sync_db_to_json()
+        else:
+            print(f"JSON has {json_count} trades, DB has {db_count}. Syncing JSON → DB")
+            manager.sync_json_to_db()
+    
+    elif args.stats:
+        stats = manager.get_stats()
+        print("\n📊 Trading Statistics")
+        print("=" * 40)
+        print(f"Total Trades: {stats['total_trades']}")
+        print(f"Open Positions: {stats['open_positions']}")
+        print(f"Closed Trades: {stats['closed_trades']}")
+        print(f"Realized P&L: ₹{stats['realized_pnl']:,.2f}")
+        print(f"Win Rate: {stats['win_rate']:.1f}%")
+        print(f"Winning: {stats['winning_trades']} | Losing: {stats['losing_trades']}")
+    
+    else:
+        # Default: show current state
+        stats = manager.get_stats()
+        print(f"\n📁 DB: {args.db_path}")
+        print(f"📄 JSON: {args.state_path}")
+        print(f"\n📊 Trades: {stats['total_trades']} total, {stats['open_positions']} open")
+        print(f"💰 Realized P&L: ₹{stats['realized_pnl']:,.2f}")
+        print("\nUse --help for available commands")

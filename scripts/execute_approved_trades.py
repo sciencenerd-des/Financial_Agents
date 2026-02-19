@@ -17,8 +17,11 @@ import os
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any
 import httpx
-import aiosqlite
 from pathlib import Path
+
+# Import unified trade manager for data synchronization
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from unified_trade_manager import UnifiedTradeManager, Trade
 
 # Configuration - SECURE: Load from environment
 GATEWAY_URL = os.getenv('GATEWAY_URL', 'http://localhost:8000')
@@ -38,6 +41,11 @@ class TradeExecutionLoop:
         self.executed_trades = []
         self.last_execution = datetime.min
         self.execution_count = 0
+        # Initialize unified trade manager for data sync
+        self.trade_manager = UnifiedTradeManager(
+            db_path=str(DB_PATH),
+            state_path=STATE_FILE
+        )
         
     async def _rate_limit(self):
         """Enforce minimum time between executions"""
@@ -57,17 +65,16 @@ class TradeExecutionLoop:
             return data.get('workflows', [])
     
     async def is_already_executed(self, workflow_id: str) -> bool:
-        """Check if this workflow was already executed"""
-        if not self.db_path.exists():
-            return False
-            
-        async with aiosqlite.connect(self.db_path) as conn:
-            cursor = await conn.execute(
-                "SELECT 1 FROM trades WHERE order_id = ?",
-                (workflow_id,)
-            )
-            result = await cursor.fetchone()
-            return result is not None
+        """Check if this workflow was already executed using unified manager"""
+        # Check in unified manager (checks both DB and JSON)
+        open_trades = self.trade_manager.get_open_trades()
+        closed_trades = self.trade_manager.get_closed_trades()
+        
+        all_trades = open_trades + closed_trades
+        for trade in all_trades:
+            if trade.id == workflow_id:
+                return True
+        return False
     
     def extract_trade_details(self, workflow: Dict) -> Optional[Dict]:
         """Extract trade details from workflow payload with validation"""
@@ -167,48 +174,28 @@ class TradeExecutionLoop:
         return trade
     
     async def record_trade(self, trade: Dict):
-        """Record trade in SQLite database"""
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        """Record trade using unified manager (syncs to both DB and JSON)"""
+        # Convert dict to Trade object
+        trade_obj = Trade(
+            id=trade['order_id'],
+            symbol=trade['symbol'],
+            strategy=trade['strategy'],
+            entry_price=trade['entry_price'],
+            quantity=trade['quantity'],
+            status='OPEN',
+            entry_time=datetime.fromisoformat(trade['entry_time']) if isinstance(trade['entry_time'], str) else trade['entry_time'],
+            confidence=trade.get('confidence'),
+            max_loss=trade.get('max_loss'),
+            expected_return=trade.get('expected_return'),
+            margin=trade.get('margin')
+        )
         
-        async with aiosqlite.connect(self.db_path) as conn:
-            # Create table if not exists
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS trades (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    order_id TEXT UNIQUE NOT NULL,
-                    symbol TEXT NOT NULL,
-                    strategy TEXT NOT NULL,
-                    entry_price REAL NOT NULL,
-                    exit_price REAL,
-                    quantity INTEGER NOT NULL,
-                    margin REAL,
-                    entry_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    exit_time TIMESTAMP,
-                    pnl REAL,
-                    status TEXT DEFAULT 'OPEN',
-                    confidence REAL,
-                    max_loss REAL,
-                    expected_return REAL,
-                    risk_reward REAL,
-                    source TEXT DEFAULT 'paper'
-                )
-            """)
-            
-            # Insert trade
-            await conn.execute("""
-                INSERT OR IGNORE INTO trades 
-                (order_id, symbol, strategy, entry_price, quantity, margin, 
-                 status, entry_time, confidence, max_loss, expected_return, risk_reward, source)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                trade['order_id'], trade['symbol'], trade['strategy'],
-                trade['entry_price'], trade['quantity'], trade.get('margin', 0),
-                trade['status'], trade['entry_time'], trade.get('confidence', 0),
-                trade.get('max_loss', 0), trade.get('expected_return', 0),
-                trade.get('risk_reward', 0), trade.get('source', 'paper')
-            ))
-            
-            await conn.commit()
+        # Use unified manager to add to both stores
+        success = self.trade_manager.add_trade(trade_obj)
+        if success:
+            print(f"   💾 Trade recorded in both DB and JSON")
+        else:
+            print(f"   ⚠️  Failed to record trade")
     
     def format_telegram_message(self, trade: Dict) -> str:
         """Format trade execution message for Telegram"""
