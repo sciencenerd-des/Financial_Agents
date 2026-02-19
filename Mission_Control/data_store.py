@@ -418,6 +418,57 @@ class TradingDatabase:
             status=row['status']
         )
     
+    def sync_with_paper_trading_state(self, state_path: str = 'data/paper_trading_state.json') -> bool:
+        """
+        Synchronize SQLite database with paper_trading_state.json.
+        Ensures both stores are aligned - removes trades from DB that don't exist in JSON.
+        """
+        try:
+            import json
+            from pathlib import Path
+            
+            state_file = Path(state_path)
+            if not state_file.exists():
+                logger.warning(f"State file not found: {state_path}")
+                return False
+            
+            with open(state_file, 'r') as f:
+                state = json.load(f)
+            
+            # Get active trade IDs from JSON state
+            json_trade_ids = {t.get('order_id') or t.get('id') for t in state.get('trades', [])}
+            
+            # Get all open trades from DB
+            db_open_trades = self.get_trades(status='open')
+            
+            # Close trades in DB that don't exist in JSON
+            orphaned = 0
+            for trade in db_open_trades:
+                if trade.id not in json_trade_ids:
+                    self.close_trade(trade.id, 0, datetime.now())
+                    orphaned += 1
+            
+            if orphaned > 0:
+                logger.info(f"Synced {orphaned} orphaned trades from DB to match JSON state")
+            
+            return True
+        except Exception as e:
+            logger.error(f"Failed to sync with paper trading state: {e}")
+            return False
+    
+    def clear_all_trades(self) -> bool:
+        """
+        Clear all trades from database. Use with caution - for manual resets only.
+        """
+        try:
+            self.cursor.execute('DELETE FROM trades')
+            self.conn.commit()
+            logger.info(f"Cleared all trades from database")
+            return True
+        except sqlite3.Error as e:
+            logger.error(f"Failed to clear trades: {e}")
+            return False
+    
     def get_open_trades(self) -> List[Trade]:
         """Get all open trades"""
         return self.get_trades(status='open')
