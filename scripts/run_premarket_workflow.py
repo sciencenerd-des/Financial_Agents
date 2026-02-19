@@ -4,9 +4,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 from datetime import date, datetime, timedelta, timezone
 
+from dotenv import load_dotenv
 import yfinance as yf
+
+# Load environment variables from .env file
+load_dotenv()
 
 from agents.drafting.service import DraftingService
 from agents.orchestrator.service import OrchestratorService
@@ -40,6 +45,166 @@ def next_thursday_list(count: int = 4) -> list[str]:
             if len(expiries) >= count:
                 break
     return expiries
+
+
+async def fetch_groww_context() -> dict | None:
+    """Fetch market context from Groww API for NIFTY, BANKNIFTY, and INDIAVIX.
+    
+    Returns structured context including:
+    - Spot price, change, change_pct
+    - IV (implied volatility) and IV percentile
+    - PCR (put-call ratio)
+    - Max pain, support/resistance levels
+    - VIX data
+    
+    Returns None if Groww API is not available or fails.
+    """
+    from shared.adapters.groww_connector import GrowwConnector
+    from shared.errors import ProviderError
+    
+    api_key = os.getenv('GROWW_API_KEY')
+    access_token = os.getenv('GROWW_ACCESS_TOKEN', '')
+    api_secret = os.getenv('GROWW_API_SECRET', '')
+    totp = os.getenv('GROWW_TOTP', '')
+    
+    # Check if Groww credentials are configured
+    has_groww_auth = bool(access_token or api_secret or totp)
+    if not api_key or not has_groww_auth:
+        print("[Groww] API credentials not configured, skipping Groww data fetch")
+        return None
+    
+    try:
+        # Initialize Groww connector
+        groww = GrowwConnector(
+            api_key=api_key,
+            access_token=access_token,
+            api_secret=api_secret,
+            totp=totp,
+            timeout_seconds=20,
+            max_retries=2,
+        )
+        
+        # Fetch data for NIFTY and BANKNIFTY
+        symbols = ["NIFTY", "BANKNIFTY"]
+        
+        # Get next Thursday expiry for option chain data
+        expiries = next_thursday_list(4)
+        primary_expiry = expiries[0] if expiries else None
+        
+        print(f"[Groww] Fetching snapshot for {symbols} with expiry {primary_expiry}")
+        snapshot = await asyncio.wait_for(
+            groww.snapshot(symbols, expiry=primary_expiry),
+            timeout=60
+        )
+        
+        out: dict = {}
+        
+        for row in snapshot:
+            symbol = row.get("symbol", "")
+            quote = row.get("quote", {}) or {}
+            option_chain = row.get("option_chain", {}) or {}
+            
+            # Extract quote data
+            last_price = float(quote.get("last_price") or quote.get("ltp") or 0)
+            close = float(quote.get("close") or quote.get("previous_close") or last_price)
+            change = last_price - close if last_price and close else 0
+            change_pct = (change / close * 100) if close else 0
+            
+            # Extract option chain metrics
+            pcr = option_chain.get("pcr")
+            if pcr is None:
+                # Calculate PCR from strikes if available
+                strikes = option_chain.get("strikes", {})
+                if isinstance(strikes, dict):
+                    total_ce_oi = sum(
+                        float(s.get("call_oi", 0)) for s in strikes.values()
+                        if isinstance(s, dict)
+                    )
+                    total_pe_oi = sum(
+                        float(s.get("put_oi", 0)) for s in strikes.values()
+                        if isinstance(s, dict)
+                    )
+                    pcr = total_pe_oi / total_ce_oi if total_ce_oi > 0 else 1.0
+            
+            # Extract IV
+            implied_vol = float(quote.get("implied_volatility") or option_chain.get("implied_volatility") or 0)
+            
+            # Extract max pain if available
+            max_pain = option_chain.get("max_pain")
+            
+            # Calculate support/resistance from option chain if available
+            strikes_data = option_chain.get("strikes", {})
+            support_resistance = {}
+            if isinstance(strikes_data, dict) and strikes_data:
+                # Find highest OI strikes for support (put) and resistance (call)
+                put_strikes = []
+                call_strikes = []
+                for strike_price, strike_data in strikes_data.items():
+                    if isinstance(strike_data, dict):
+                        put_oi = float(strike_data.get("put_oi", 0))
+                        call_oi = float(strike_data.get("call_oi", 0))
+                        put_strikes.append((float(strike_price), put_oi))
+                        call_strikes.append((float(strike_price), call_oi))
+                
+                # Sort by OI and get top 3
+                put_strikes.sort(key=lambda x: x[1], reverse=True)
+                call_strikes.sort(key=lambda x: x[1], reverse=True)
+                
+                support_resistance = {
+                    "support_levels": [s[0] for s in put_strikes[:3]],
+                    "resistance_levels": [s[0] for s in call_strikes[:3]],
+                }
+            
+            out[symbol] = {
+                "last_price": last_price,
+                "close": close,
+                "change": change,
+                "change_pct": change_pct,
+                "implied_volatility": implied_vol,
+                "pcr": pcr,
+                "max_pain": max_pain,
+                "support_resistance": support_resistance,
+                "expiry": primary_expiry,
+            }
+        
+        # Fetch INDIAVIX separately via yfinance (Groww doesn't have India VIX)
+        # Keep yfinance for VIX as fallback
+        try:
+            def fetch_vix():
+                ticker = yf.Ticker("^INDIAVIX")
+                daily = ticker.history(period="5d", interval="1d", auto_adjust=False)
+                return daily
+            
+            vix_daily = await asyncio.to_thread(fetch_vix)
+            if len(vix_daily) >= 2:
+                vix_prior = vix_daily.iloc[-2]
+                vix_latest = vix_daily.iloc[-1]
+            else:
+                vix_prior = vix_daily.iloc[-1]
+                vix_latest = vix_daily.iloc[-1]
+            
+            out["INDIAVIX"] = {
+                "last_price": float(vix_latest["Close"]),
+                "close": float(vix_prior["Close"]),
+                "change": float(vix_latest["Close"] - vix_prior["Close"]),
+                "change_pct": float((vix_latest["Close"] - vix_prior["Close"]) / vix_prior["Close"] * 100) if vix_prior["Close"] else 0,
+            }
+        except Exception as e:
+            print(f"[Groww] Failed to fetch VIX: {e}")
+            out["INDIAVIX"] = {"last_price": 0, "close": 0, "change": 0, "change_pct": 0}
+        
+        print(f"[Groww] Successfully fetched market context: {list(out.keys())}")
+        return out
+        
+    except ProviderError as e:
+        print(f"[Groww] Provider error: {e}")
+        return None
+    except asyncio.TimeoutError:
+        print("[Groww] Timeout fetching data")
+        return None
+    except Exception as e:
+        print(f"[Groww] Unexpected error: {type(e).__name__}: {e}")
+        return None
 
 
 async def fetch_yf_context() -> dict:
@@ -107,26 +272,86 @@ async def run(capital_inr: int = 2000, per_strategy_timeout: int = 120) -> dict:
     expiries = next_thursday_list(4)
     primary_expiry = expiries[0]
 
+    # Try Groww first, fallback to yfinance
+    market_context = await fetch_groww_context()
+    data_source = "groww"
+    
+    if not market_context:
+        print("[DataSource] Falling back to yfinance for market context")
+        yf_context = await asyncio.wait_for(fetch_yf_context(), timeout=60)
+        market_context = yf_context
+        data_source = "yfinance"
+    else:
+        print(f"[DataSource] Using Groww market data")
+        # Convert Groww context to yfinance-like structure for compatibility
+        yf_context = {
+            "NIFTY": {
+                "latest_price": market_context["NIFTY"]["last_price"],
+                "prior_close": market_context["NIFTY"]["close"],
+            },
+            "BANKNIFTY": {
+                "latest_price": market_context["BANKNIFTY"]["last_price"],
+                "prior_close": market_context["BANKNIFTY"]["close"],
+            },
+            "INDIAVIX": {
+                "latest_close": market_context.get("INDIAVIX", {}).get("last_price", 0),
+                "prior_close": market_context.get("INDIAVIX", {}).get("close", 0),
+            },
+        }
+
     groww_snap = await asyncio.wait_for(provider.snapshot(["NIFTY", "BANKNIFTY"], expiry=primary_expiry), timeout=60)
-    yf_context = await asyncio.wait_for(fetch_yf_context(), timeout=60)
 
     snap_map = {row.get("symbol"): row for row in groww_snap}
     nifty_quote = snap_map.get("NIFTY", {}).get("quote", {})
     banknifty_quote = snap_map.get("BANKNIFTY", {}).get("quote", {})
 
-    nifty_prior_close = yf_context["NIFTY"]["prior_close"]
-    nifty_last = float(nifty_quote.get("last_price") or yf_context["NIFTY"]["latest_price"])
-    nifty_gap_pct = ((nifty_last - nifty_prior_close) / nifty_prior_close) * 100 if nifty_prior_close else 0.0
+    # Use Groww data if available, otherwise fall back to provider snapshot
+    if data_source == "groww" and "NIFTY" in market_context:
+        nifty_ctx = market_context["NIFTY"]
+        nifty_last = nifty_ctx["last_price"]
+        nifty_prior_close = nifty_ctx["close"]
+        nifty_gap_pct = nifty_ctx["change_pct"]
+        
+        # Use Groww-derived metrics
+        implied_vol = nifty_ctx.get("implied_volatility", 0)
+        pcr = nifty_ctx.get("pcr", 1.0)
+        
+        # Calculate IV percentile based on VIX change
+        vix_ctx = market_context.get("INDIAVIX", {})
+        vix_latest = vix_ctx.get("last_price", 0)
+        vix_prior = vix_ctx.get("close", 0)
+        vix_jump = (vix_latest - vix_prior) / vix_prior if vix_prior else 0.0
+        iv_percentile = min(0.98, max(0.35, 0.50 + max(vix_jump, 0.0) + implied_vol / 1000.0))
+        
+        # Calculate trend strength from gap
+        trend_strength = min(0.95, abs(nifty_gap_pct) / 2.0 + 0.2)
+        
+        # Calculate realized vol
+        realized_vol = min(0.6, 0.12 + abs(nifty_gap_pct) / 10.0)
+        
+        # Extract max pain and support/resistance from Groww
+        max_pain = nifty_ctx.get("max_pain")
+        support_resistance = nifty_ctx.get("support_resistance", {})
+        
+        print(f"[Groww Metrics] IV: {implied_vol:.2f}, PCR: {pcr:.2f}, Max Pain: {max_pain}, Trend: {trend_strength:.2f}")
+    else:
+        # Use yfinance fallback calculations
+        nifty_prior_close = yf_context["NIFTY"]["prior_close"]
+        nifty_last = float(nifty_quote.get("last_price") or yf_context["NIFTY"]["latest_price"])
+        nifty_gap_pct = ((nifty_last - nifty_prior_close) / nifty_prior_close) * 100 if nifty_prior_close else 0.0
 
-    vix_prior = yf_context["INDIAVIX"]["prior_close"]
-    vix_latest = yf_context["INDIAVIX"]["latest_close"]
-    vix_jump = (vix_latest - vix_prior) / vix_prior if vix_prior else 0.0
+        vix_prior = yf_context["INDIAVIX"]["prior_close"]
+        vix_latest = yf_context["INDIAVIX"]["latest_close"]
+        vix_jump = (vix_latest - vix_prior) / vix_prior if vix_prior else 0.0
 
-    implied_vol = float(nifty_quote.get("implied_volatility") or 0.0)
-    iv_percentile = min(0.98, max(0.35, 0.50 + max(vix_jump, 0.0) + implied_vol / 1000.0))
-    pcr = 1.08 if nifty_gap_pct < 0 else 0.95
-    trend_strength = min(0.95, abs(nifty_gap_pct) / 2.0 + 0.2)
-    realized_vol = min(0.6, 0.12 + abs(nifty_gap_pct) / 10.0)
+        implied_vol = float(nifty_quote.get("implied_volatility") or 0.0)
+        iv_percentile = min(0.98, max(0.35, 0.50 + max(vix_jump, 0.0) + implied_vol / 1000.0))
+        pcr = 1.08 if nifty_gap_pct < 0 else 0.95
+        trend_strength = min(0.95, abs(nifty_gap_pct) / 2.0 + 0.2)
+        realized_vol = min(0.6, 0.12 + abs(nifty_gap_pct) / 10.0)
+        
+        max_pain = None
+        support_resistance = {}
 
     class RuntimeMarketProvider:
         async def snapshot(self, symbols: list[str], expiry: str | None = None):
@@ -173,6 +398,11 @@ async def run(capital_inr: int = 2000, per_strategy_timeout: int = 120) -> dict:
                     "iv_percentile": iv_percentile,
                     "pcr": pcr,
                     "trend_strength": trend_strength,
+                    "data_source": data_source,
+                    "implied_volatility": implied_vol,
+                    "max_pain": max_pain,
+                    "support_resistance": support_resistance,
+                    "nifty_gap_pct": nifty_gap_pct,
                 },
             )
         ),
@@ -329,11 +559,17 @@ async def run(capital_inr: int = 2000, per_strategy_timeout: int = 120) -> dict:
         "mode": "paper_observation_real_zai",
         "llm_client": type(llm).__name__,
         "groww_provider": type(provider).__name__,
+        "data_source": data_source,
         "market_summary": {
             "nifty_last": nifty_last,
             "nifty_gap_pct_vs_prior_close": nifty_gap_pct,
-            "banknifty_last": float(banknifty_quote.get("last_price") or yf_context["BANKNIFTY"]["latest_price"]),
-            "indiavix_latest_close": vix_latest,
+            "banknifty_last": float(banknifty_quote.get("last_price") or market_context.get("BANKNIFTY", {}).get("last_price", 0)),
+            "indiavix_latest_close": market_context.get("INDIAVIX", {}).get("last_price", vix_latest if 'vix_latest' in dir() else 0),
+        },
+        "market_context": {
+            "nifty": market_context.get("NIFTY", {}),
+            "banknifty": market_context.get("BANKNIFTY", {}),
+            "indiavix": market_context.get("INDIAVIX", {}),
         },
         "perception_regime": perception_result.regime_event.payload,
         "strategy_trials": runs,
