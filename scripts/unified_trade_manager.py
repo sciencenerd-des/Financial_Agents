@@ -490,6 +490,57 @@ class UnifiedTradeManager:
             'losing_trades': losing_trades,
             'win_rate': (winning_trades / len(closed_trades) * 100) if closed_trades else 0
         }
+    
+    # ==================== LIVE P&L WRAPPERS (from data_store) ====================
+    
+    async def get_live_pnl(self, trade_id: str) -> float:
+        """
+        Calculate live P&L for a specific trade using current market price from Groww.
+        
+        Args:
+            trade_id: ID of the trade to calculate P&L for
+            
+        Returns:
+            Current unrealized P&L for the trade (0.0 if trade not found or error)
+        """
+        try:
+            # Import data_store here to avoid circular imports
+            import sys
+            from pathlib import Path
+            mission_control_path = Path(__file__).parent.parent / 'Mission_Control'
+            if str(mission_control_path) not in sys.path:
+                sys.path.insert(0, str(mission_control_path))
+            
+            from data_store import DataStore
+            
+            with DataStore() as store:
+                return await store.get_live_pnl(trade_id)
+        except Exception as e:
+            logger.error(f"Failed to get live P&L for trade {trade_id}: {e}")
+            return 0.0
+    
+    async def get_all_live_pnl(self) -> Dict[str, float]:
+        """
+        Calculate live P&L for all open trades using current market prices.
+        
+        Returns:
+            Dictionary mapping trade_id to unrealized P&L
+        """
+        try:
+            # Import data_store here to avoid circular imports
+            import sys
+            from pathlib import Path
+            mission_control_path = Path(__file__).parent.parent / 'Mission_Control'
+            if str(mission_control_path) not in sys.path:
+                sys.path.insert(0, str(mission_control_path))
+            
+            from data_store import DataStore
+            
+            with DataStore() as store:
+                return await store.get_all_live_pnl()
+        except Exception as e:
+            logger.error(f"Failed to get all live P&L: {e}")
+            return {}
 
 
     # ==================== LIVE P&L (yfinance fallback) ====================

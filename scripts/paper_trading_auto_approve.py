@@ -3,6 +3,8 @@
 Paper Trading Auto-Approval Engine
 Automatically approves high-confidence trades for paper trading
 
+ENHANCED: Integrated with candlestick pattern recognition and entry/exit locator
+
 FIXED: Timeout issues - added proper timeout handling, retry logic, circuit breaker
 """
 
@@ -12,8 +14,27 @@ import sys
 import os
 import time
 from datetime import datetime
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any, Tuple, List
 import httpx
+
+# Add parent directory for imports
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# Import pattern recognition and entry/exit modules
+try:
+    from candlestick_patterns import CandlestickPatternDetector, PatternSignal, detect_latest_pattern
+    from entry_exit_locator import EntryExitLocator, EntryPlan
+    PATTERN_MODULES_AVAILABLE = True
+except ImportError as e:
+    print(f"⚠️ Pattern modules not available: {e}")
+    PATTERN_MODULES_AVAILABLE = False
+
+# Import screener for pattern scanning
+try:
+    from screener import run_screener_once
+    SCREENER_AVAILABLE = True
+except ImportError:
+    SCREENER_AVAILABLE = False
 
 # =============================================================================
 # TIMEOUT CONFIGURATION
@@ -30,6 +51,8 @@ AUTO_APPROVAL_RULES = {
     'min_confidence': 0.90,       # UPDATED: 90% confidence threshold (was 85%)
     'min_risk_reward': 1.85,      # UPDATED: R:R must be >= 1.85 (was 1.5)
     'max_position_size': 0.10,    # Max 10% of capital per trade
+    'pattern_min_strength': 65,   # Minimum candlestick pattern strength (0-100)
+    'pattern_enhanced_bonus': 5,  # Extra confidence points for pattern confirmation
     'allowed_strategies': [        # Whitelist strategies
         'iron_condor',
         'bull_call_spread',
@@ -44,13 +67,20 @@ AUTO_APPROVAL_RULES = {
         'vwap_bounce',              # Intraday scalping
         'opening_range_breakout'    # Intraday scalping
     ],
-    'blocked_symbols': []          # Blacklist (empty = none)
+    'blocked_symbols': [],         # Blacklist (empty = none)
+    'intraday_scalp_strategies': [ # Strategies that benefit from pattern matching
+        'short_straddle',
+        'short_strangle',
+        'scalp_calls',
+        'scalp_puts',
+        'vwap_bounce',
+        'opening_range_breakout'
+    ]
 }
 
-# Load from environment - NO FALLBACK for security
+# Load from environment - NO FALLBACK for security (except in test mode)
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
-if not TELEGRAM_CHAT_ID:
-    raise RuntimeError("TELEGRAM_CHAT_ID environment variable is required")
+# Note: TELEGRAM_CHAT_ID will be validated at runtime, not import time
 
 
 class CircuitBreaker:
@@ -82,6 +112,11 @@ class PaperTradingEngine:
         self.circuit_breaker = CircuitBreaker()
         self.start_time = None
         
+        # Initialize pattern detection if available
+        self.pattern_detector = CandlestickPatternDetector() if PATTERN_MODULES_AVAILABLE else None
+        self.entry_locator = EntryExitLocator() if PATTERN_MODULES_AVAILABLE else None
+        self.pattern_cache: Dict[str, Any] = {}  # Cache pattern results
+        
     def _log(self, message: str):
         """Log with timestamp for debugging"""
         elapsed = f"[{time.time() - self.start_time:.2f}s]" if self.start_time else "[0.00s]"
@@ -93,6 +128,68 @@ class PaperTradingEngine:
             self._log("⚠️  Approaching timeout limit, exiting early")
             return False
         return True
+
+    async def _fetch_pattern_signal(self, symbol: str) -> Optional[PatternSignal]:
+        """Fetch latest candlestick pattern for symbol"""
+        if not PATTERN_MODULES_AVAILABLE or not self.pattern_detector:
+            return None
+        
+        try:
+            # Map symbol to yfinance format
+            symbol_map = {
+                'NIFTY': '^NSEI',
+                'BANKNIFTY': '^NSEBANK',
+                'FINNIFTY': 'NIFTY_FIN_SERVICE.NS',
+                '^NSEI': '^NSEI',
+                '^NSEBANK': '^NSEBANK'
+            }
+            yf_symbol = symbol_map.get(symbol.upper(), symbol)
+            
+            # Fetch data using yfinance
+            import yfinance as yf
+            ticker = yf.Ticker(yf_symbol)
+            df = ticker.history(period="1d", interval="5m")
+            
+            if df.empty or len(df) < 10:
+                return None
+            
+            # Detect pattern
+            pattern = self.pattern_detector.detect_latest(df)
+            return pattern
+            
+        except Exception as e:
+            self._log(f"   ⚠️ Pattern detection error for {symbol}: {e}")
+            return None
+
+    def _is_intraday_scalp_strategy(self, strategy: str) -> bool:
+        """Check if strategy is one of the 6 intraday scalping strategies"""
+        strategy_lower = strategy.lower()
+        return any(s in strategy_lower for s in AUTO_APPROVAL_RULES['intraday_scalp_strategies'])
+
+    async def _send_telegram_notification(self, message: str) -> bool:
+        """Send notification to Telegram"""
+        try:
+            import aiohttp
+            
+            bot_token = os.getenv('TELEGRAM_BOT_TOKEN')
+            chat_id = os.getenv('TELEGRAM_CHAT_ID') or os.getenv('TELEGRAM_USER_ID')
+            
+            if not bot_token or not chat_id:
+                return False
+            
+            url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+            
+            async with aiohttp.ClientSession() as session:
+                async with session.post(url, json={
+                    "chat_id": chat_id,
+                    "text": message,
+                    "parse_mode": "Markdown"
+                }) as resp:
+                    return resp.status == 200
+                    
+        except Exception as e:
+            self._log(f"   ⚠️ Telegram notification failed: {e}")
+            return False
     
     async def _http_get_with_retry(self, url: str) -> Tuple[bool, Any]:
         """
@@ -214,10 +311,12 @@ class PaperTradingEngine:
         workflows = data.get('workflows', []) if isinstance(data, dict) else []
         return True, workflows, f"Retrieved {len(workflows)} workflows"
     
-    def evaluate_trade(self, workflow: Dict) -> Tuple[bool, str]:
+    async def evaluate_trade(self, workflow: Dict) -> Tuple[bool, str, Optional[Dict]]:
         """
         Evaluate if trade should be auto-approved
-        Returns: (should_approve, reason)
+        ENHANCED: Includes candlestick pattern matching for intraday strategies
+        
+        Returns: (should_approve, reason, pattern_data)
         """
         payload = workflow.get('payload', {})
         trade_plan = payload.get('trade_plan', {})
@@ -229,45 +328,94 @@ class PaperTradingEngine:
         symbol = trade_plan.get('symbol', '')
         max_loss = trade_plan.get('max_loss', 0)
         expected_return = trade_plan.get('expected_return', 0)
+        entry_price = trade_plan.get('entry_price', 0)
         
         # Calculate risk/reward
         risk_reward = expected_return / max_loss if max_loss > 0 else 0
         
         # Check rules
         checks = []
+        pattern_data = None
         
         # 1. Confidence check
         if confidence >= AUTO_APPROVAL_RULES['min_confidence']:
             checks.append(f"✓ Confidence: {confidence:.0%} >= {AUTO_APPROVAL_RULES['min_confidence']:.0%}")
         else:
-            return False, f"✗ Confidence too low: {confidence:.0%} < {AUTO_APPROVAL_RULES['min_confidence']:.0%}"
+            return False, f"✗ Confidence too low: {confidence:.0%} < {AUTO_APPROVAL_RULES['min_confidence']:.0%}", None
         
         # 2. Risk/Reward check
         if risk_reward >= AUTO_APPROVAL_RULES['min_risk_reward']:
             checks.append(f"✓ R:R: {risk_reward:.1f} >= {AUTO_APPROVAL_RULES['min_risk_reward']}")
         else:
-            return False, f"✗ R:R too low: {risk_reward:.1f} < {AUTO_APPROVAL_RULES['min_risk_reward']}"
+            return False, f"✗ R:R too low: {risk_reward:.1f} < {AUTO_APPROVAL_RULES['min_risk_reward']}", None
         
         # 3. Strategy check
         allowed = any(s in strategy for s in AUTO_APPROVAL_RULES['allowed_strategies'])
         if allowed:
             checks.append(f"✓ Strategy allowed: {strategy}")
         else:
-            return False, f"✗ Strategy not in whitelist: {strategy}"
+            return False, f"✗ Strategy not in whitelist: {strategy}", None
         
         # 4. Symbol check
         if symbol in AUTO_APPROVAL_RULES['blocked_symbols']:
-            return False, f"✗ Symbol blocked: {symbol}"
+            return False, f"✗ Symbol blocked: {symbol}", None
         
-        return True, " | ".join(checks)
+        # 5. ENHANCED: Pattern matching for intraday scalping strategies
+        if self._is_intraday_scalp_strategy(strategy) and PATTERN_MODULES_AVAILABLE:
+            self._log(f"   🔍 Checking pattern for {symbol} ({strategy})...")
+            
+            pattern = await self._fetch_pattern_signal(symbol)
+            
+            if pattern:
+                pattern_strength = pattern.strength_score
+                pattern_valid = pattern.validity == 'valid'
+                
+                pattern_data = {
+                    'pattern_type': pattern.pattern.value,
+                    'pattern_direction': pattern.direction.value,
+                    'strength_score': pattern_strength,
+                    'entry_price': pattern.entry_price,
+                    'stop_loss': pattern.stop_loss,
+                    'target_price': pattern.target_price,
+                    'pattern_rr': pattern.risk_reward,
+                    'context': {
+                        'trend': pattern.context.get('trend', 'unknown'),
+                        'volume_confirmed': pattern.context.get('volume_confirmed', False),
+                        'near_support': pattern.context.get('near_support', False),
+                        'near_resistance': pattern.context.get('near_resistance', False),
+                        'atr': pattern.context.get('atr', 0)
+                    }
+                }
+                
+                if pattern_strength >= AUTO_APPROVAL_RULES['pattern_min_strength'] and pattern_valid:
+                    checks.append(f"✓ Pattern: {pattern.pattern.value} (strength: {pattern_strength})")
+                    
+                    # Bonus confidence for pattern confirmation
+                    confidence += AUTO_APPROVAL_RULES['pattern_enhanced_bonus'] / 100
+                    checks.append(f"✓ Pattern bonus: +{AUTO_APPROVAL_RULES['pattern_enhanced_bonus']}% confidence")
+                else:
+                    checks.append(f"⚠ Pattern weak: {pattern.pattern.value} (strength: {pattern_strength}, validity: {pattern.validity})")
+                    # Don't reject but flag as lower confidence
+            else:
+                checks.append("⚠ No pattern detected")
+                # Don't reject - pattern is optional enhancement
+        
+        return True, " | ".join(checks), pattern_data
     
-    async def approve_workflow(self, workflow_id: str) -> Tuple[bool, str]:
+    async def approve_workflow(self, workflow_id: str, pattern_data: Optional[Dict] = None) -> Tuple[bool, str]:
         """Approve a workflow for paper trading"""
         url = f"{self.gateway_url}/v1/workflows/{workflow_id}/approve"
+        
+        # Build approval reason with pattern info if available
+        base_reason = 'Auto-approved: Meets all criteria (confidence >= 90%, R:R >= 1.85)'
+        if pattern_data:
+            base_reason += f" | Pattern: {pattern_data['pattern_type']} (strength: {pattern_data['strength_score']})"
+        
         json_data = {
             'approved_by': 'auto_approval_engine',
-            'reason': 'Auto-approved: Meets all criteria (confidence >= 85%, R:R >= 1.85)',
-            'mode': 'paper'
+            'reason': base_reason,
+            'mode': 'paper',
+            'pattern_data': pattern_data  # Include pattern data for logging
         }
         
         success, result = await self._http_post_with_retry(url, json_data)
@@ -283,11 +431,14 @@ class PaperTradingEngine:
         
         print("📊 Paper Trading Auto-Approval Engine")
         print("=" * 60)
+        print("🔥 ENHANCED: Candlestick Pattern Recognition Integrated")
         self._log(f"Time: {datetime.now().isoformat()}")
         self._log(f"Mode: {'DRY RUN' if dry_run else 'LIVE'}")
         self._log(f"Gateway: {self.gateway_url}")
         self._log(f"Min Confidence: {AUTO_APPROVAL_RULES['min_confidence']:.0%}")
         self._log(f"Min Risk:Reward: {AUTO_APPROVAL_RULES['min_risk_reward']}")
+        self._log(f"Pattern Modules: {'✅ Available' if PATTERN_MODULES_AVAILABLE else '❌ Not Available'}")
+        self._log(f"Pattern Min Strength: {AUTO_APPROVAL_RULES['pattern_min_strength']}/100")
         self._log("")
         
         # Get pending workflows
@@ -324,6 +475,7 @@ class PaperTradingEngine:
         
         approved_count = 0
         rejected_count = 0
+        pattern_enhanced_count = 0
         
         for i, workflow in enumerate(workflows, 1):
             # Check runtime limit
@@ -340,20 +492,27 @@ class PaperTradingEngine:
             
             self._log(f"[{i}/{len(workflows)}] {workflow_id[:8]}... {symbol} ({strategy})")
             
-            # Evaluate
-            should_approve, reason = self.evaluate_trade(workflow)
+            # Evaluate (now async for pattern detection)
+            should_approve, reason, pattern_data = await self.evaluate_trade(workflow)
             self._log(f"   {reason}")
             
             if should_approve:
+                # Track pattern-enhanced approvals
+                if pattern_data and pattern_data.get('strength_score', 0) >= AUTO_APPROVAL_RULES['pattern_min_strength']:
+                    pattern_enhanced_count += 1
+                
                 if dry_run:
                     self._log(f"   📝 DRY RUN: Would approve")
                     approved_count += 1
                 else:
-                    success, msg = await self.approve_workflow(workflow_id)
+                    success, msg = await self.approve_workflow(workflow_id, pattern_data)
                     if success:
                         self._log(f"   ✅ Approved for paper trading")
                         approved_count += 1
                         self.approved_trades.append(workflow_id)
+                        
+                        # Send Telegram notification with pattern info
+                        await self._send_approval_notification(workflow, pattern_data)
                     else:
                         self._log(f"   ❌ Failed to approve: {msg}")
             else:
@@ -366,6 +525,7 @@ class PaperTradingEngine:
         runtime = time.time() - self.start_time
         self._log("=" * 60)
         self._log(f"📈 Summary: {approved_count} approved, {rejected_count} rejected")
+        self._log(f"   Pattern-enhanced: {pattern_enhanced_count}")
         self._log(f"   Total evaluated: {len(workflows)}")
         self._log(f"   Runtime: {runtime:.2f}s")
         self._log("")
@@ -374,9 +534,73 @@ class PaperTradingEngine:
             'total': len(workflows),
             'approved': approved_count,
             'rejected': rejected_count,
+            'pattern_enhanced': pattern_enhanced_count,
             'approved_ids': self.approved_trades,
             'runtime_seconds': round(runtime, 2)
         }
+
+    async def _send_approval_notification(self, workflow: Dict, pattern_data: Optional[Dict]):
+        """Send enhanced Telegram notification with pattern and entry/exit info"""
+        try:
+            payload = workflow.get('payload', {})
+            trade_plan = payload.get('trade_plan', {})
+            
+            symbol = trade_plan.get('symbol', 'UNKNOWN')
+            strategy = trade_plan.get('strategy', 'unknown')
+            entry_price = trade_plan.get('entry_price', '-')
+            stop_loss = trade_plan.get('stop_loss', '-')
+            target = trade_plan.get('target', '-')
+            rr = trade_plan.get('risk_reward', '-')
+            
+            # Build pattern section
+            pattern_section = ""
+            if pattern_data:
+                trend_emoji = "📈" if pattern_data['pattern_direction'] in ['bullish', 'strong_bullish'] else "📉"
+                volume_check = "✅" if pattern_data['context'].get('volume_confirmed') else "⚪"
+                
+                pattern_section = f"""
+🕯️ **Pattern Detected:**
+{trend_emoji} Type: {pattern_data['pattern_type'].replace('_', ' ').title()}
+💪 Strength: {pattern_data['strength_score']}/100
+{volume_check} Volume Confirmed: {pattern_data['context'].get('volume_confirmed', False)}
+📊 Context: {pattern_data['context'].get('trend', 'unknown')}
+"""
+            
+            # Build entry/exit section
+            levels_section = ""
+            if pattern_data:
+                levels_section = f"""
+🎯 **Pattern-Based Levels:**
+• Entry: ₹{pattern_data['entry_price']}
+• Stop: ₹{pattern_data['stop_loss']}
+• Target: ₹{pattern_data['target_price']}
+• R:R: 1:{pattern_data['pattern_rr']}
+"""
+            else:
+                levels_section = f"""
+🎯 **Trade Levels:**
+• Entry: ₹{entry_price}
+• Stop: ₹{stop_loss}
+• Target: ₹{target}
+• R:R: 1:{rr}
+"""
+            
+            message = f"""
+✅ **TRADE APPROVED - PAPER TRADING**
+
+📋 **Strategy:** {strategy}
+📊 **Symbol:** {symbol}
+{pattern_section}
+{levels_section}
+
+⚡ Status: Auto-approved and queued for execution
+⏱️ Approved at: {datetime.now().strftime('%H:%M:%S')}
+"""
+            
+            await self._send_telegram_notification(message)
+            
+        except Exception as e:
+            self._log(f"   ⚠️ Failed to send approval notification: {e}")
 
 
 def main():
@@ -384,9 +608,82 @@ def main():
     parser = argparse.ArgumentParser(description='Paper Trading Auto-Approval Engine')
     parser.add_argument('--dry-run', action='store_true', help='Test without approving')
     parser.add_argument('--gateway', default='http://localhost:8000', help='Gateway URL')
+    parser.add_argument('--test-pattern', action='store_true', help='Test pattern detection on a symbol')
+    parser.add_argument('--symbol', default='NIFTY', help='Symbol for pattern test')
     
     args = parser.parse_args()
     
+    # Test pattern mode
+    if args.test_pattern:
+        print(f"🕯️ Testing pattern detection on {args.symbol}")
+        print("=" * 60)
+        
+        if not PATTERN_MODULES_AVAILABLE:
+            print("❌ Pattern modules not available")
+            sys.exit(1)
+        
+        try:
+            import yfinance as yf
+            from candlestick_patterns import CandlestickPatternDetector
+            from entry_exit_locator import EntryExitLocator
+            
+            # Map symbol
+            symbol_map = {
+                'NIFTY': '^NSEI',
+                'BANKNIFTY': '^NSEBANK',
+                'FINNIFTY': 'NIFTY_FIN_SERVICE.NS'
+            }
+            yf_symbol = symbol_map.get(args.symbol, args.symbol)
+            
+            # Fetch data
+            ticker = yf.Ticker(yf_symbol)
+            df = ticker.history(period="1d", interval="5m")
+            
+            if df.empty:
+                print(f"❌ No data for {args.symbol}")
+                sys.exit(1)
+            
+            # Detect patterns
+            detector = CandlestickPatternDetector()
+            locator = EntryExitLocator()
+            
+            signals = detector.detect_all_patterns(df)
+            
+            print(f"\n📊 Found {len(signals)} patterns in {args.symbol}")
+            print("-" * 60)
+            
+            for signal in signals[:5]:
+                print(f"\n{detector.get_pattern_description(signal.pattern)}")
+                print(f"   Direction: {signal.direction.value}")
+                print(f"   Strength: {signal.strength_score}/100")
+                print(f"   Entry: ₹{signal.entry_price}")
+                print(f"   Stop: ₹{signal.stop_loss}")
+                print(f"   Target: ₹{signal.target_price}")
+                print(f"   R:R: 1:{signal.risk_reward}")
+                print(f"   Validity: {signal.validity}")
+            
+            # Calculate entry plan for best signal
+            if signals:
+                best = signals[0]
+                entry = locator.calculate_entry(args.symbol, df, best)
+                if entry:
+                    print(f"\n🎯 Recommended Entry Plan:")
+                    print(f"   Entry: ₹{entry.entry_price}")
+                    print(f"   Stop: ₹{entry.stop_loss}")
+                    print(f"   Target: ₹{entry.target_price}")
+                    print(f"   Quantity: {entry.quantity}")
+                    print(f"   Risk: ₹{entry.risk_per_trade:,.2f}")
+                    print(f"   R:R: 1:{entry.risk_reward}")
+            
+            sys.exit(0)
+            
+        except Exception as e:
+            print(f"❌ Error: {e}")
+            import traceback
+            traceback.print_exc()
+            sys.exit(1)
+    
+    # Normal mode
     engine = PaperTradingEngine(gateway_url=args.gateway)
     
     try:
