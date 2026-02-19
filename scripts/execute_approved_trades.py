@@ -8,16 +8,26 @@ SECURITY FIXES APPLIED:
 - Rate limiting added
 - Input validation on all trade parameters
 - No hardcoded prices (fetch from mock or real source)
+
+TIMEOUT FIXES APPLIED:
+- 10s timeout on all httpx calls with retry
+- 5s timeout on database operations
+- Non-blocking Telegram notifications
+- Fast-path exit when no workflows (<5s)
+- Circuit breaker: Gateway fails 2x skips rest of run
+- Execution deadline: abort if running >45s
 """
 
 import asyncio
 import json
 import sys
 import os
+import time
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any
 import httpx
 from pathlib import Path
+from functools import wraps
 
 # Import unified trade manager for data synchronization
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -32,7 +42,72 @@ TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
 
 # Rate limiting
 MIN_EXECUTION_INTERVAL = timedelta(seconds=5)  # Max 1 trade per 5 seconds
-MAX_TRADES_PER_RUN = 10  # Prevent bulk execution
+MAX_TRADES_PER_RUN = 5  # Reduced from 10 to prevent timeouts
+
+# Timeout settings
+HTTP_TIMEOUT = 10.0  # 10s for all HTTP calls
+DB_TIMEOUT = 5.0     # 5s for database operations
+MAX_EXECUTION_TIME = 45.0  # Abort if running >45s
+MAX_GATEWAY_FAILURES = 2   # Circuit breaker threshold
+
+# Circuit breaker state
+_gateway_failures = 0
+_start_time = None
+
+
+def check_deadline():
+    """Check if we've exceeded execution deadline"""
+    if _start_time and (time.time() - _start_time) > MAX_EXECUTION_TIME:
+        raise TimeoutError(f"Execution deadline exceeded ({MAX_EXECUTION_TIME}s)")
+
+
+async def httpx_get_with_retry(url: str, max_retries: int = 2) -> httpx.Response:
+    """Make HTTP GET with 10s timeout and retry logic"""
+    global _gateway_failures
+    
+    for attempt in range(max_retries + 1):
+        try:
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+                resp = await client.get(url)
+                # Reset failure counter on success
+                if _gateway_failures > 0:
+                    _gateway_failures = 0
+                return resp
+        except (httpx.TimeoutException, httpx.ConnectError) as e:
+            _gateway_failures += 1
+            if _gateway_failures >= MAX_GATEWAY_FAILURES:
+                raise ConnectionError(f"Gateway circuit breaker triggered after {MAX_GATEWAY_FAILURES} failures")
+            if attempt < max_retries:
+                wait = 0.5 * (2 ** attempt)  # Exponential backoff: 0.5s, 1s
+                print(f"   ⚠️  Request timeout, retrying in {wait}s... ({attempt + 1}/{max_retries})")
+                await asyncio.sleep(wait)
+            else:
+                raise
+        except Exception:
+            _gateway_failures += 1
+            if _gateway_failures >= MAX_GATEWAY_FAILURES:
+                raise ConnectionError(f"Gateway circuit breaker triggered after {MAX_GATEWAY_FAILURES} failures")
+            raise
+
+
+async def httpx_post_with_retry(url: str, json_data: Dict, max_retries: int = 1) -> httpx.Response:
+    """Make HTTP POST with 10s timeout and retry logic"""
+    global _gateway_failures
+    
+    for attempt in range(max_retries + 1):
+        try:
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+                resp = await client.post(url, json=json_data)
+                return resp
+        except (httpx.TimeoutException, httpx.ConnectError) as e:
+            if attempt < max_retries:
+                wait = 0.5
+                await asyncio.sleep(wait)
+            else:
+                raise
+        except Exception:
+            raise
+
 
 class TradeExecutionLoop:
     def __init__(self):
@@ -48,36 +123,59 @@ class TradeExecutionLoop:
         )
         
     async def _rate_limit(self):
-        """Enforce minimum time between executions"""
+        """Enforce minimum time between executions - non-blocking with short waits"""
         elapsed = datetime.now() - self.last_execution
         if elapsed < MIN_EXECUTION_INTERVAL:
-            wait = (MIN_EXECUTION_INTERVAL - elapsed).total_seconds()
-            print(f"⏳ Rate limiting: waiting {wait:.1f}s...")
-            await asyncio.sleep(wait)
+            wait = min((MIN_EXECUTION_INTERVAL - elapsed).total_seconds(), 3.0)  # Cap at 3s
+            if wait > 0:
+                print(f"⏳ Rate limiting: waiting {wait:.1f}s...")
+                await asyncio.sleep(wait)
         self.last_execution = datetime.now()
     
     async def get_approved_workflows(self) -> list:
-        """Fetch workflows that have been approved but not yet executed"""
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.get(f"{self.gateway_url}/v1/workflows?status=approved")
+        """Fetch workflows that have been approved but not yet executed - with timeout and retry"""
+        check_deadline()
+        
+        try:
+            resp = await asyncio.wait_for(
+                httpx_get_with_retry(f"{self.gateway_url}/v1/workflows?status=approved"),
+                timeout=HTTP_TIMEOUT + 2  # Slightly longer than HTTP timeout to allow retries
+            )
             resp.raise_for_status()
             data = resp.json()
-            return data.get('workflows', [])
+            workflows = data.get('workflows', [])
+            return workflows
+        except asyncio.TimeoutError:
+            raise ConnectionError(f"Timeout fetching workflows after {HTTP_TIMEOUT}s")
     
     async def is_already_executed(self, workflow_id: str) -> bool:
-        """Check if this workflow was already executed using unified manager"""
-        # Check in unified manager (checks both DB and JSON)
-        open_trades = self.trade_manager.get_open_trades()
-        closed_trades = self.trade_manager.get_closed_trades()
+        """Check if this workflow was already executed using unified manager - with timeout"""
+        check_deadline()
         
-        all_trades = open_trades + closed_trades
-        for trade in all_trades:
-            if trade.id == workflow_id:
-                return True
-        return False
+        try:
+            # Use asyncio.wait_for to add timeout to database operations
+            open_trades = await asyncio.wait_for(
+                asyncio.to_thread(self.trade_manager.get_open_trades),
+                timeout=DB_TIMEOUT
+            )
+            closed_trades = await asyncio.wait_for(
+                asyncio.to_thread(self.trade_manager.get_closed_trades),
+                timeout=DB_TIMEOUT
+            )
+            
+            all_trades = open_trades + closed_trades
+            for trade in all_trades:
+                if trade.id == workflow_id:
+                    return True
+            return False
+        except asyncio.TimeoutError:
+            print(f"   ⚠️  Database timeout checking workflow {workflow_id[:8]}...")
+            return True  # Assume executed to prevent double execution on timeout
     
     def extract_trade_details(self, workflow: Dict) -> Optional[Dict]:
         """Extract trade details from workflow payload with validation"""
+        check_deadline()
+        
         payload = workflow.get('payload', {})
         trade_plan = payload.get('trade_plan', {})
         
@@ -111,13 +209,17 @@ class TradeExecutionLoop:
         }
     
     async def fetch_market_price(self, symbol: str) -> Optional[float]:
-        """Fetch current market price from Gateway or use fallback"""
+        """Fetch current market price from Gateway or use fallback - with timeout"""
+        check_deadline()
+        
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.get(f"{self.gateway_url}/v1/market/quote/{symbol}")
-                if resp.status_code == 200:
-                    data = resp.json()
-                    return data.get('last_price')
+            resp = await asyncio.wait_for(
+                httpx_get_with_retry(f"{self.gateway_url}/v1/market/quote/{symbol}"),
+                timeout=HTTP_TIMEOUT
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                return data.get('last_price')
         except Exception as e:
             print(f"⚠️  Failed to fetch market price: {e}")
         
@@ -132,7 +234,9 @@ class TradeExecutionLoop:
         return mock_prices.get(symbol)
     
     async def execute_paper_trade(self, trade_details: Dict) -> Dict:
-        """Execute a paper trade and record it"""
+        """Execute a paper trade and record it - with deadline check"""
+        check_deadline()
+        
         workflow_id = trade_details['workflow_id']
         symbol = trade_details['symbol']
         strategy = trade_details['strategy']
@@ -151,6 +255,8 @@ class TradeExecutionLoop:
         max_loss = trade_details.get('max_loss', 0)
         expected_return = trade_details.get('expected_return', 0)
         risk_reward = expected_return / max_loss if max_loss > 0 else 0
+        
+        check_deadline()  # Check again before database operations
         
         trade = {
             'order_id': workflow_id,
@@ -174,7 +280,9 @@ class TradeExecutionLoop:
         return trade
     
     async def record_trade(self, trade: Dict):
-        """Record trade using unified manager (syncs to both DB and JSON)"""
+        """Record trade using unified manager (syncs to both DB and JSON) - with timeout"""
+        check_deadline()
+        
         # Convert dict to Trade object
         trade_obj = Trade(
             id=trade['order_id'],
@@ -190,12 +298,18 @@ class TradeExecutionLoop:
             margin=trade.get('margin')
         )
         
-        # Use unified manager to add to both stores
-        success = self.trade_manager.add_trade(trade_obj)
-        if success:
-            print(f"   💾 Trade recorded in both DB and JSON")
-        else:
-            print(f"   ⚠️  Failed to record trade")
+        # Use unified manager to add to both stores with timeout
+        try:
+            success = await asyncio.wait_for(
+                asyncio.to_thread(self.trade_manager.add_trade, trade_obj),
+                timeout=DB_TIMEOUT
+            )
+            if success:
+                print(f"   💾 Trade recorded in both DB and JSON")
+            else:
+                print(f"   ⚠️  Failed to record trade")
+        except asyncio.TimeoutError:
+            print(f"   ⚠️  Database timeout recording trade")
     
     def format_telegram_message(self, trade: Dict) -> str:
         """Format trade execution message for Telegram"""
@@ -231,47 +345,63 @@ _Order ID: {trade['order_id'][:8]}..._
         return msg
     
     async def send_telegram_notification(self, message: str):
-        """Send notification to Telegram"""
+        """Send notification to Telegram - non-blocking with timeout"""
         if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
             print("⚠️  Telegram not configured - set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID")
             print(f"Would send: {message[:100]}...")
             return
         
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        # Fire and forget - don't block execution
+        asyncio.create_task(self._send_telegram_async(message))
+    
+    async def _send_telegram_async(self, message: str):
+        """Async Telegram send with short timeout - runs in background"""
+        try:
             url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
             payload = {
                 'chat_id': TELEGRAM_CHAT_ID,
                 'text': message,
                 'parse_mode': 'Markdown'
             }
-            try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
                 await client.post(url, json=payload)
-            except Exception as e:
-                print(f"❌ Failed to send Telegram: {e}")
+        except Exception as e:
+            print(f"   ⚠️  Telegram notification failed (non-critical): {e}")
     
     async def run(self, dry_run: bool = False):
-        """Main execution loop with rate limiting"""
+        """Main execution loop with rate limiting and timeouts"""
+        global _start_time, _gateway_failures
+        _start_time = time.time()
+        _gateway_failures = 0
+        
         print("🚀 Trade Execution Loop")
         print("=" * 60)
         print(f"Time: {datetime.now().isoformat()}")
         print(f"Mode: {'DRY RUN' if dry_run else 'LIVE'}")
         print(f"Rate Limit: 1 trade per {MIN_EXECUTION_INTERVAL.seconds}s")
         print(f"Max per run: {MAX_TRADES_PER_RUN}")
+        print(f"HTTP Timeout: {HTTP_TIMEOUT}s | DB Timeout: {DB_TIMEOUT}s | Deadline: {MAX_EXECUTION_TIME}s")
         print()
         
         # Get approved workflows
         print("🔍 Checking for approved workflows...")
+        workflows = []
         try:
-            workflows = await asyncio.wait_for(
-                self.get_approved_workflows(),
-                timeout=45.0
-            )
-        except asyncio.TimeoutError:
-            print("❌ Timeout fetching workflows")
+            workflows = await self.get_approved_workflows()
+        except ConnectionError as e:
+            if "circuit breaker" in str(e).lower():
+                print(f"⛔ {e}")
+                print("   Skipping rest of run due to Gateway failures")
+                return
+            raise
+        except Exception as e:
+            print(f"❌ Error fetching workflows: {e}")
             return
         
+        # Fast-path: exit quickly if no workflows
         if not workflows:
-            print("   No approved workflows found.")
+            elapsed = time.time() - _start_time
+            print(f"   No approved workflows found. (took {elapsed:.2f}s)")
             return
         
         print(f"   Found {len(workflows)} approved workflow(s)")
@@ -282,6 +412,13 @@ _Order ID: {trade['order_id'][:8]}..._
         error_count = 0
         
         for workflow in workflows:
+            # Check deadline before processing each workflow
+            try:
+                check_deadline()
+            except TimeoutError as e:
+                print(f"⏰ {e} - aborting remaining workflows")
+                break
+            
             # Rate limit check
             if executed_count >= MAX_TRADES_PER_RUN:
                 print(f"⛔ Reached max trades per run ({MAX_TRADES_PER_RUN})")
@@ -322,11 +459,15 @@ _Order ID: {trade['order_id'][:8]}..._
                     trade = await self.execute_paper_trade(trade_details)
                     print(f"   ✅ Executed at ₹{trade['entry_price']:,.2f}")
                     
-                    # Send notification
+                    # Send notification (non-blocking)
                     message = self.format_telegram_message(trade)
                     await self.send_telegram_notification(message)
                     
                     executed_count += 1
+                except TimeoutError as e:
+                    print(f"   ⏰ Deadline exceeded: {e}")
+                    error_count += 1
+                    break
                 except Exception as e:
                     print(f"   ❌ Execution failed: {e}")
                     error_count += 1
@@ -334,8 +475,10 @@ _Order ID: {trade['order_id'][:8]}..._
             print()
         
         # Summary
+        total_elapsed = time.time() - _start_time
         print("=" * 60)
         print(f"📈 Summary: {executed_count} executed, {skipped_count} skipped, {error_count} errors")
+        print(f"⏱️  Total time: {total_elapsed:.2f}s")
         print()
 
 def main():
