@@ -14,6 +14,7 @@ Fixes:
 
 import asyncio
 import json
+import os
 import pickle
 import time
 from dataclasses import dataclass, asdict
@@ -22,9 +23,17 @@ from pathlib import Path
 from typing import List, Optional, Dict, Callable, Any
 from functools import lru_cache
 
+import aiohttp
 import numpy as np
 import pandas as pd
 import yfinance as yf
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
 
 # Constants
 DATA_CACHE_DIR = Path("~/.cache/financial_agents/backtest").expanduser()
@@ -109,6 +118,91 @@ class DataCache:
             print(f"⚠️ Cache write failed: {e}")
 
 
+async def fetch_groww_historical(symbol: str, days: int) -> Optional[pd.DataFrame]:
+    """Fetch historical OHLCV data from Groww API.
+    
+    Args:
+        symbol: Trading symbol (e.g., 'NIFTY', 'RELIANCE')
+        days: Number of days of historical data to fetch
+        
+    Returns:
+        DataFrame with OHLCV data or None if fetch fails
+    """
+    api_key = os.getenv('GROWW_API_KEY')
+    if not api_key:
+        logger.warning("GROWW_API_KEY not set, skipping Groww data fetch")
+        return None
+    
+    # Map common symbols to Groww format
+    symbol_map = {
+        'NIFTY': 'NSE_INDEX|Nifty 50',
+        'BANKNIFTY': 'NSE_INDEX|Nifty Bank',
+        'FINNIFTY': 'NSE_INDEX|Nifty Financial Services',
+        'SENSEX': 'BSE_INDEX|SENSEX',
+        'INDIAVIX': 'NSE_INDEX|India VIX'
+    }
+    
+    groww_symbol = symbol_map.get(symbol.upper(), symbol)
+    
+    # Calculate date range
+    end_date = datetime.now()
+    start_date = end_date - timedelta(days=days)
+    
+    # Groww API endpoint for historical data
+    url = "https://groww.in/v1/api/stocks_chart/v2/chart"
+    
+    params = {
+        'symbol': groww_symbol,
+        'exchange': 'NSE',
+        'interval': '1d',
+        'from': int(start_date.timestamp()),
+        'to': int(end_date.timestamp())
+    }
+    
+    headers = {
+        'Authorization': f'Bearer {api_key}',
+        'Content-Type': 'application/json',
+        'User-Agent': 'Mozilla/5.0 (compatible; FinancialAgents/1.0)'
+    }
+    
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, params=params, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as response:
+                if response.status != 200:
+                    logger.warning(f"Groww API returned {response.status} for {symbol}")
+                    return None
+                
+                data = await response.json()
+                
+                if not data or 'candles' not in data or not data['candles']:
+                    logger.warning(f"No data returned from Groww for {symbol}")
+                    return None
+                
+                # Parse Groww candle data [timestamp, open, high, low, close, volume]
+                candles = data['candles']
+                df_data = {
+                    'Open': [c[1] for c in candles],
+                    'High': [c[2] for c in candles],
+                    'Low': [c[3] for c in candles],
+                    'Close': [c[4] for c in candles],
+                    'Volume': [c[5] for c in candles]
+                }
+                
+                # Convert timestamps to datetime index
+                timestamps = [datetime.fromtimestamp(c[0] / 1000) for c in candles]
+                df = pd.DataFrame(df_data, index=timestamps)
+                
+                logger.info(f"✅ Fetched {len(df)} rows from Groww for {symbol}")
+                return df
+                
+    except asyncio.TimeoutError:
+        logger.warning(f"⏱️ Timeout fetching {symbol} from Groww")
+        return None
+    except Exception as e:
+        logger.warning(f"⚠️ Error fetching {symbol} from Groww: {e}")
+        return None
+
+
 async def fetch_yfinance_data(symbol: str, start_date: str, end_date: str) -> pd.DataFrame:
     """Fetch data from yfinance using asyncio.to_thread() to avoid blocking."""
     # Map symbols to yfinance tickers
@@ -132,7 +226,10 @@ async def fetch_yfinance_data(symbol: str, start_date: str, end_date: str) -> pd
 
 
 async def load_data_with_cache(symbol: str, days: int = DEFAULT_BACKTEST_DAYS) -> pd.DataFrame:
-    """Load data with caching support."""
+    """Load data with caching support.
+    
+    Tries Groww API first for real-time data, falls back to yfinance if unavailable.
+    """
     end_date = datetime.now()
     start_date = end_date - timedelta(days=days)
     
@@ -145,7 +242,25 @@ async def load_data_with_cache(symbol: str, days: int = DEFAULT_BACKTEST_DAYS) -
         print(f"📦 Using cached data for {symbol} ({len(cached_data)} rows)")
         return cached_data
     
-    # Fetch from yfinance
+    # Try Groww API first for real historical data
+    print(f"📡 Fetching {symbol} data from Groww API...")
+    try:
+        groww_data = await asyncio.wait_for(
+            fetch_groww_historical(symbol, days),
+            timeout=30.0
+        )
+        
+        if groww_data is not None and not groww_data.empty:
+            # Cache the Groww data
+            DataCache.set(symbol, start_str, end_str, groww_data)
+            print(f"✅ Using Groww data: {len(groww_data)} rows for {symbol}")
+            return groww_data
+    except asyncio.TimeoutError:
+        print(f"⏱️ Groww API timeout for {symbol}, trying yfinance...")
+    except Exception as e:
+        print(f"⚠️ Groww API error for {symbol}: {e}, trying yfinance...")
+    
+    # Fallback to yfinance
     print(f"📡 Fetching {symbol} data from yfinance...")
     try:
         data = await asyncio.wait_for(
@@ -158,14 +273,14 @@ async def load_data_with_cache(symbol: str, days: int = DEFAULT_BACKTEST_DAYS) -
         
         # Cache the data
         DataCache.set(symbol, start_str, end_str, data)
-        print(f"✅ Fetched {len(data)} rows for {symbol}")
+        print(f"✅ Fetched {len(data)} rows from yfinance for {symbol}")
         return data
         
     except asyncio.TimeoutError:
-        print(f"⏱️ Timeout fetching {symbol}, using synthetic data")
+        print(f"⏱️ Timeout fetching {symbol} from yfinance, using synthetic data")
         return generate_synthetic_data(symbol, days)
     except Exception as e:
-        print(f"⚠️ Error fetching {symbol}: {e}, using synthetic data")
+        print(f"⚠️ Error fetching {symbol} from yfinance: {e}, using synthetic data")
         return generate_synthetic_data(symbol, days)
 
 
