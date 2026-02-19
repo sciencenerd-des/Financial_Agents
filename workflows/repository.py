@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -10,6 +11,32 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from shared.contracts import WorkflowResponse, WorkflowStatus
 from shared.errors import WorkflowNotFoundError
 from workflows.models import Base, WorkflowRow
+
+
+# ============== INPUT VALIDATION FUNCTIONS ==============
+
+def validate_limit(limit: int, max_limit: int = 100) -> int:
+    """Validate query limit parameter"""
+    if not isinstance(limit, int):
+        try:
+            limit = int(limit)
+        except (ValueError, TypeError):
+            raise ValueError(f"Limit must be an integer")
+    if limit < 1 or limit > max_limit:
+        raise ValueError(f"Limit must be between 1 and {max_limit}")
+    return limit
+
+
+def validate_correlation_id(correlation_id: str) -> str:
+    """Validate correlation ID format"""
+    if not correlation_id or not isinstance(correlation_id, str):
+        raise ValueError("Correlation ID must be a non-empty string")
+    if len(correlation_id) > 100:
+        raise ValueError("Correlation ID must be 100 characters or less")
+    # Allow alphanumeric, hyphens, and underscores
+    if not re.match(r'^[a-zA-Z0-9\-_]+$', correlation_id):
+        raise ValueError("Correlation ID contains invalid characters")
+    return correlation_id
 
 
 @dataclass
@@ -44,6 +71,9 @@ class InMemoryWorkflowRepository:
         return
 
     async def create(self, correlation_id: str, payload: dict) -> WorkflowEntity:
+        """Create a new workflow with validation"""
+        correlation_id = validate_correlation_id(correlation_id)
+        
         now = datetime.now(timezone.utc)
         entity = WorkflowEntity(
             workflow_id=str(uuid.uuid4()),
@@ -69,6 +99,9 @@ class InMemoryWorkflowRepository:
         status: WorkflowStatus | None = None,
         limit: int = 50,
     ) -> list[WorkflowEntity]:
+        """List workflows with validated limit"""
+        limit = validate_limit(limit, max_limit=100)
+        
         items = list(self._items.values())
         if status:
             items = [item for item in items if item.status == status]
@@ -141,6 +174,9 @@ class SQLWorkflowRepository:
         status: WorkflowStatus | None = None,
         limit: int = 50,
     ) -> list[WorkflowEntity]:
+        """List workflows from database with validated limit"""
+        limit = validate_limit(limit, max_limit=100)
+        
         async with self._session_factory() as session:
             query = select(WorkflowRow)
             if status:

@@ -2,27 +2,53 @@
 """
 Mission Control FastAPI Backend
 API wrapper for trading metrics, P&L calculations, and risk analysis
+
+Security Features:
+- CSRF Protection
+- Security Headers
+- Secure Logging
+- Audit Logging
+- Request Timeouts
+- Rate Limiting (slowapi)
+- API Key Authentication
 """
 
 import os
-from fastapi import FastAPI, HTTPException, Security, Depends, Request
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from fastapi.security import APIKeyHeader
 from contextlib import asynccontextmanager
-from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
-from slowapi.errors import RateLimitExceeded
+from typing import Optional
+
 import uvicorn
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from fastapi import FastAPI, HTTPException, Request, Depends, Security
+from fastapi.responses import JSONResponse
+from fastapi.security import APIKeyHeader
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+
+# Import security utilities
+from shared.security import (
+    get_secure_logger,
+    AuditLogger,
+    add_security_middleware,
+    safe_error_response,
+    SENSITIVE_FIELDS
+)
 
 # Import the data store
 from data_store import DataStore
 
+# Initialize secure logger
+logger = get_secure_logger('mission_control')
+audit_logger = AuditLogger(logger)
+
 # Global data store instance and thread pool
 data_store: DataStore = None
 thread_pool = ThreadPoolExecutor(max_workers=4)
+
+# Track system start time for health checks
+_system_start_time = None
 
 # Rate limiting setup
 limiter = Limiter(key_func=get_remote_address)
@@ -52,16 +78,30 @@ def get_data_store() -> DataStore:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manage application lifespan - startup and shutdown"""
+    import time
+    global _system_start_time
+    
     # Startup - initialize data store
+    _system_start_time = time.time()
     store = get_data_store()
-    print("✅ Mission Control Data Store connected")
+    logger.info("Mission Control Data Store connected")
+    audit_logger.log_security_event(
+        'SYSTEM_STARTUP',
+        'info',
+        {'message': 'Mission Control API started'}
+    )
     yield
     # Shutdown
     global data_store
     if data_store:
         data_store.close()
         data_store = None
-        print("✅ Mission Control Data Store disconnected")
+        logger.info("Mission Control Data Store disconnected")
+        audit_logger.log_security_event(
+            'SYSTEM_SHUTDOWN',
+            'info',
+            {'message': 'Mission Control API shutting down'}
+        )
 
 
 app = FastAPI(
@@ -75,13 +115,18 @@ app = FastAPI(
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-# CORS for localhost:3000, 3001, 3002, 3010
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://localhost:3001", "http://localhost:3002", "http://localhost:3010"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+# Add security middleware
+add_security_middleware(
+    app,
+    allowed_hosts=['localhost', '*.localhost', '127.0.0.1'],
+    cors_origins=[
+        "http://localhost:3000",
+        "http://localhost:3001",
+        "http://localhost:3002",
+        "http://localhost:3010"
+    ],
+    timeout_seconds=30.0,
+    rate_limit_per_minute=60
 )
 
 
@@ -92,9 +137,23 @@ def run_sync(func, *args, **kwargs):
     return loop.run_in_executor(thread_pool, lambda: func(*args, **kwargs))
 
 
+async def get_request_context(request: Request) -> dict:
+    """Extract request context for audit logging."""
+    forwarded = request.headers.get('X-Forwarded-For')
+    client_ip = forwarded.split(',')[0].strip() if forwarded else (
+        request.client.host if request.client else 'unknown'
+    )
+    return {
+        'client_ip': client_ip,
+        'user_agent': request.headers.get('User-Agent', 'unknown'),
+        'path': request.url.path,
+        'method': request.method
+    }
+
+
 @app.get("/api/v1/trades")
 @limiter.limit("100/minute")
-async def get_trades(request: Request, status: str = None, api_key: str = Depends(verify_api_key)):
+async def get_trades(request: Request, status: Optional[str] = None, api_key: str = Depends(verify_api_key)):
     """
     Get trading data with optional status filter.
     
@@ -106,13 +165,22 @@ async def get_trades(request: Request, status: str = None, api_key: str = Depend
     """
     try:
         result = await run_sync(data_store.get_trading_data, status)
+        audit_logger.log_data_access('trades', 'read', 'system', request)
         return result
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get trades: {str(e)}")
+        logger.error(f"Failed to get trades: {type(e).__name__}")
+        audit_logger.log_security_event(
+            'DATA_ACCESS_ERROR',
+            'error',
+            {'resource': 'trades', 'error_type': type(e).__name__},
+            request
+        )
+        raise HTTPException(status_code=500, detail="Failed to retrieve trading data")
 
 
 @app.get("/api/v1/pnl")
-async def get_pnl(period: str = "daily"):
+@limiter.limit("100/minute")
+async def get_pnl(request: Request, period: str = "daily", api_key: str = Depends(verify_api_key)):
     """
     Get P&L metrics.
     
@@ -124,13 +192,16 @@ async def get_pnl(period: str = "daily"):
     """
     try:
         result = await run_sync(data_store.get_pnl, period)
+        audit_logger.log_data_access('pnl', 'read', 'system', request)
         return result
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get P&L: {str(e)}")
+        logger.error(f"Failed to get P&L: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="Failed to retrieve P&L data")
 
 
 @app.get("/api/v1/agents")
-async def get_agents(status: str = None):
+@limiter.limit("100/minute")
+async def get_agents(request: Request, status: Optional[str] = None, api_key: str = Depends(verify_api_key)):
     """
     Get agent status summary.
     
@@ -142,13 +213,16 @@ async def get_agents(status: str = None):
     """
     try:
         result = await run_sync(data_store.get_agent_status, status)
+        audit_logger.log_data_access('agents', 'read', 'system', request)
         return result
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get agents: {str(e)}")
+        logger.error(f"Failed to get agents: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="Failed to retrieve agent data")
 
 
 @app.get("/api/v1/cron-jobs")
-async def get_cron_jobs():
+@limiter.limit("100/minute")
+async def get_cron_jobs(request: Request, api_key: str = Depends(verify_api_key)):
     """
     Get all cron jobs.
     
@@ -157,13 +231,21 @@ async def get_cron_jobs():
     """
     try:
         result = await run_sync(data_store.get_cron_jobs)
+        audit_logger.log_data_access('cron_jobs', 'read', 'system', request)
         return {"jobs": result}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get cron jobs: {str(e)}")
+        logger.error(f"Failed to get cron jobs: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="Failed to retrieve cron jobs")
 
 
 @app.get("/api/v1/security")
-async def get_security_status(severity: str = None, status: str = None):
+@limiter.limit("100/minute")
+async def get_security_status(
+    request: Request,
+    severity: Optional[str] = None,
+    status: Optional[str] = None,
+    api_key: str = Depends(verify_api_key)
+):
     """
     Get security audit status.
     
@@ -176,15 +258,16 @@ async def get_security_status(severity: str = None, status: str = None):
     """
     try:
         result = await run_sync(data_store.get_security_status, severity, status)
+        audit_logger.log_data_access('security_status', 'read', 'system', request)
         return result
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get security status: {str(e)}")
+        logger.error(f"Failed to get security status: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="Failed to retrieve security status")
 
-
-# Additional endpoints for extended functionality
 
 @app.get("/api/v1/risk-metrics")
-async def get_risk_metrics():
+@limiter.limit("100/minute")
+async def get_risk_metrics(request: Request, api_key: str = Depends(verify_api_key)):
     """
     Get comprehensive risk metrics.
     
@@ -193,13 +276,16 @@ async def get_risk_metrics():
     """
     try:
         result = await run_sync(data_store.get_risk_metrics)
+        audit_logger.log_data_access('risk_metrics', 'read', 'system', request)
         return result
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get risk metrics: {str(e)}")
+        logger.error(f"Failed to get risk metrics: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="Failed to retrieve risk metrics")
 
 
 @app.get("/api/v1/system-status")
-async def get_system_status():
+@limiter.limit("100/minute")
+async def get_system_status(request: Request, api_key: str = Depends(verify_api_key)):
     """
     Get overall system status.
     
@@ -208,13 +294,16 @@ async def get_system_status():
     """
     try:
         result = await run_sync(data_store.get_system_status)
+        audit_logger.log_data_access('system_status', 'read', 'system', request)
         return result
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get system status: {str(e)}")
+        logger.error(f"Failed to get system status: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="Failed to retrieve system status")
 
 
 @app.get("/api/v1/realtime-pnl")
-async def get_realtime_pnl():
+@limiter.limit("100/minute")
+async def get_realtime_pnl(request: Request, api_key: str = Depends(verify_api_key)):
     """
     Get real-time P&L summary across multiple periods.
     
@@ -223,19 +312,35 @@ async def get_realtime_pnl():
     """
     try:
         result = await run_sync(data_store.get_realtime_pnl)
+        audit_logger.log_data_access('realtime_pnl', 'read', 'system', request)
         return result
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get realtime P&L: {str(e)}")
+        logger.error(f"Failed to get realtime P&L: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="Failed to retrieve real-time P&L")
 
 
 @app.get("/health")
-async def health_check():
+@limiter.limit("100/minute")
+async def health_check(request: Request):
     """Health check endpoint"""
-    return {"status": "healthy", "service": "Mission Control API"}
+    import time
+    uptime = time.time() - _system_start_time if _system_start_time else 0
+    
+    # Check database connectivity
+    db_status = "healthy" if data_store and hasattr(data_store, 'is_connected') and data_store.is_connected else "unknown"
+    
+    return {
+        "status": "healthy",
+        "service": "Mission Control API",
+        "version": "1.0.0",
+        "uptime_seconds": round(uptime, 2),
+        "database": db_status
+    }
 
 
 @app.get("/")
-async def root():
+@limiter.limit("100/minute")
+async def root(request: Request):
     """Root endpoint - API info"""
     return {
         "name": "Mission Control API",
@@ -250,8 +355,45 @@ async def root():
             "/api/v1/system-status",
             "/api/v1/realtime-pnl",
             "/health"
+        ],
+        "security_features": [
+            "CSRF Protection",
+            "Security Headers",
+            "Secure Logging",
+            "Audit Logging",
+            "Request Timeouts (30s)",
+            "Rate Limiting (100 req/min via slowapi)",
+            "API Key Authentication (X-API-Key)"
         ]
     }
+
+
+# Global exception handler for uncaught exceptions
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    """Handle uncaught exceptions without leaking sensitive information."""
+    import traceback
+    
+    # Log the full exception securely (redacts sensitive data)
+    logger.exception(f"Unhandled exception in {request.method} {request.url.path}")
+    
+    # Log to audit
+    audit_logger.log_security_event(
+        'UNHANDLED_EXCEPTION',
+        'error',
+        {
+            'path': request.url.path,
+            'method': request.method,
+            'error_type': type(exc).__name__
+        },
+        request
+    )
+    
+    # Return safe error response (no sensitive info)
+    return JSONResponse(
+        status_code=500,
+        content=safe_error_response(exc, include_details=False)
+    )
 
 
 if __name__ == "__main__":

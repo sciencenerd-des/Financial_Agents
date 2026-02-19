@@ -32,11 +32,13 @@ SENSITIVE_FIELDS = {
 # Regex patterns for sensitive data
 SENSITIVE_PATTERNS = [
     (re.compile(r'(password|passwd|pwd)\s*[=:]\s*[^\s&]+', re.IGNORECASE), r'\1=[REDACTED]'),
-    (re.compile(r'(api[_-]?key|apikey)\s*[=:]\s*[^\s&]+', re.IGNORECASE), r'\1=[REDACTED]'),
+    (re.compile(r'(api[_-]?key|apikey)\s*[=:\s]+\s*([^\s&]+)', re.IGNORECASE), r'\1: [REDACTED]'),
     (re.compile(r'(secret|token)\s*[=:]\s*[^\s&]+', re.IGNORECASE), r'\1=[REDACTED]'),
     (re.compile(r'(Bearer\s+)[a-zA-Z0-9_\-\.]+'), r'\1[REDACTED]'),
     (re.compile(r'(redis://[^:]+:)[^@]+(@)'), r'\1[REDACTED]\2'),
     (re.compile(r'(postgresql://[^:]+:)[^@]+(@)'), r'\1[REDACTED]\2'),
+    (re.compile(r'([a-zA-Z0-9_\-]*key\s*=\s*)[^\s&]+', re.IGNORECASE), r'\1[REDACTED]'),
+    (re.compile(r'(key[:\s]+)([a-zA-Z0-9_\-]{8,})', re.IGNORECASE), r'\1[REDACTED]'),
 ]
 
 

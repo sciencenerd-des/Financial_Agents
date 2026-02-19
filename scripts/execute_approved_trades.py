@@ -45,17 +45,17 @@ def validate_environment():
     Log warning for default values being used.
     """
     required = ['TELEGRAM_BOT_TOKEN']
-    optional_defaults = {
-        'GATEWAY_URL': GATEWAY_URL,
-        'REDIS_URL': os.getenv('REDIS_URL', 'redis://localhost:6379/0'),
-        'TELEGRAM_CHAT_ID': TELEGRAM_CHAT_ID
-    }
     
     missing = [var for var in required if not os.getenv(var)]
     if missing:
         raise RuntimeError(f"Missing required environment variables: {missing}")
     
     # Log warnings for default values
+    optional_defaults = {
+        'GATEWAY_URL': os.getenv('GATEWAY_URL', 'http://localhost:8000'),
+        'REDIS_URL': os.getenv('REDIS_URL', 'redis://localhost:6379/0'),
+        'TELEGRAM_CHAT_ID': os.getenv('TELEGRAM_CHAT_ID', '1824313419')
+    }
     for var, default_val in optional_defaults.items():
         if not os.getenv(var):
             print(f"⚠️  Warning: {var} not set, using default: {default_val}")

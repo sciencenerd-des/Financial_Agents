@@ -10,11 +10,19 @@ from datetime import datetime
 from typing import Optional, Dict, Any
 from dataclasses import dataclass
 
+from dotenv import load_dotenv
+load_dotenv()
+
 try:
     from growwapi import GrowwClient
 except ImportError:
     print("⚠️  growwapi not installed. Install with: pip install growwapi")
     GrowwClient = None
+
+try:
+    import yfinance as yf
+except ImportError:
+    yf = None
 
 @dataclass
 class TradeExecution:
@@ -56,7 +64,36 @@ class PaperTradingExecutor:
             print(f"❌ Failed to initialize Groww client: {e}")
             return False
     
-    def execute_paper_trade(self, workflow: Dict) -> TradeExecution:
+    async def _fetch_yfinance_price(self, symbol: str) -> float:
+        """Fallback price fetcher using yfinance"""
+        if not yf:
+            print("⚠️  yfinance not available, using default price")
+            return 22000.0
+        
+        try:
+            # Convert symbol format if needed (e.g., NIFTY -> ^NSEI)
+            yf_symbol = symbol.replace('NIFTY', '^NSEI').replace('BANKNIFTY', '^NSEBANK')
+            ticker = yf.Ticker(yf_symbol)
+            info = ticker.info
+            return info.get('regularMarketPrice', 22000.0)
+        except Exception as e:
+            print(f"⚠️  yfinance fallback failed: {e}")
+            return 22000.0
+    
+    async def fetch_market_price(self, symbol: str) -> float:
+        """Get real-time price from Groww API"""
+        if self.client:
+            try:
+                # Use Groww client to fetch quote
+                quote = await self.client.get_quote(symbol)
+                return quote['ltp']  # Last traded price
+            except Exception as e:
+                print(f"⚠️ Groww API failed: {e}")
+        
+        # Fallback to yfinance
+        return await self._fetch_yfinance_price(symbol)
+    
+    async def execute_paper_trade(self, workflow: Dict) -> TradeExecution:
         """Execute a paper trade (simulated, no real money)"""
         payload = workflow.get('payload', {})
         trade_plan = payload.get('trade_plan', {})
@@ -64,8 +101,8 @@ class PaperTradingExecutor:
         symbol = trade_plan.get('symbol', 'NIFTY')
         strategy = trade_plan.get('strategy', 'unknown')
         
-        # Simulate entry price (in production, get from market)
-        entry_price = 22000  # Placeholder
+        # Get REAL entry price from market
+        entry_price = await self.fetch_market_price(symbol)
         quantity = 50  # 1 lot of NIFTY
         
         trade = TradeExecution(
@@ -90,11 +127,14 @@ class PaperTradingExecutor:
         
         return trade
     
-    def close_position(self, symbol: str, exit_price: float) -> Optional[TradeExecution]:
+    async def close_position(self, symbol: str) -> Optional[TradeExecution]:
         """Close a paper trading position"""
         if symbol not in self.positions:
             print(f"❌ No open position for {symbol}")
             return None
+        
+        # Get REAL exit price from market
+        exit_price = await self.fetch_market_price(symbol)
         
         trade = self.positions[symbol]
         trade.status = 'CLOSED'
@@ -215,6 +255,11 @@ async def main():
     
     # Save state
     executor.save_state()
+    
+    # Test price fetching
+    print("\n🧪 Testing price fetching...")
+    test_price = await executor.fetch_market_price('NIFTY')
+    print(f"   NIFTY current price: ₹{test_price}")
 
 if __name__ == "__main__":
     asyncio.run(main())

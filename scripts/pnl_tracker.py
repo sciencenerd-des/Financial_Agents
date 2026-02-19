@@ -302,11 +302,13 @@ def main():
     print()
     
     # Show open positions
-    open_pos = tracker.get_open_positions()
+    open_pos = tracker.get_open_positions(limit=100)
     if open_pos:
         print(f"🔓 Open Positions: {len(open_pos)}")
-        for pos in open_pos:
+        for pos in open_pos[:10]:  # Show first 10
             print(f"   {pos.symbol} ({pos.strategy}) - Entry: ₹{pos.entry_price}")
+        if len(open_pos) > 10:
+            print(f"   ... and {len(open_pos) - 10} more")
     else:
         print("🔓 No open positions")
     

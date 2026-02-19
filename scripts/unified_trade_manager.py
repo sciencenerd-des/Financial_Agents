@@ -3,17 +3,73 @@
 Unified Trade Data Manager
 Synchronizes trades between SQLite database and JSON state file
 Ensures both stores are always consistent
+
+SECURITY FIXES APPLIED:
+- All SQL queries use parameterized statements (?, not f-strings/.format)
+- SQLite connection timeouts enforced (10s connect, 5s busy)
+- Input validation on all API parameters
+- LIMIT 100 default on all queries with pagination support
 """
 
 import json
 import sqlite3
+import re
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass, asdict
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+# ============== INPUT VALIDATION FUNCTIONS ==============
+
+def validate_symbol(symbol: str) -> str:
+    """Validate trading symbol format (3-10 uppercase chars)"""
+    if not symbol or not isinstance(symbol, str):
+        raise ValueError("Symbol must be a non-empty string")
+    if not re.match(r'^[A-Z]{3,10}$', symbol.upper()):
+        raise ValueError(f"Invalid symbol: {symbol}. Must be 3-10 uppercase letters.")
+    return symbol.upper()
+
+
+def validate_limit(limit: Any, max_limit: int = 100) -> int:
+    """Validate query limit parameter"""
+    if not isinstance(limit, int):
+        try:
+            limit = int(limit)
+        except (ValueError, TypeError):
+            raise ValueError(f"Limit must be an integer")
+    if limit < 1 or limit > max_limit:
+        raise ValueError(f"Limit must be between 1 and {max_limit}")
+    return limit
+
+
+def validate_offset(offset: Any) -> int:
+    """Validate pagination offset"""
+    if not isinstance(offset, int):
+        try:
+            offset = int(offset)
+        except (ValueError, TypeError):
+            raise ValueError(f"Offset must be an integer")
+    if offset < 0:
+        raise ValueError("Offset must be non-negative")
+    return offset
+
+
+# ============== DATABASE CONNECTION HELPER ==============
+
+def get_db_connection(db_path: Path) -> sqlite3.Connection:
+    """Create SQLite connection with security settings"""
+    conn = sqlite3.connect(
+        str(db_path),
+        timeout=10.0,  # 10s connection timeout
+        check_same_thread=False
+    )
+    conn.execute('PRAGMA busy_timeout = 5000')  # 5s busy timeout
+    conn.execute('PRAGMA journal_mode = WAL')   # Better concurrency
+    return conn
 
 @dataclass
 class Trade:
@@ -49,34 +105,33 @@ class UnifiedTradeManager:
         self._ensure_db_exists()
     
     def _ensure_db_exists(self):
-        """Ensure database and tables exist"""
+        """Ensure database and tables exist with timeout protection"""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS trades (
-                id TEXT PRIMARY KEY,
-                order_id TEXT,
-                symbol TEXT,
-                strategy TEXT,
-                entry_price REAL,
-                exit_price REAL,
-                quantity INTEGER,
-                entry_time TEXT,
-                exit_time TEXT,
-                pnl REAL,
-                status TEXT,
-                confidence REAL,
-                max_loss REAL,
-                expected_return REAL,
-                margin REAL
-            )
-        ''')
-        
-        conn.commit()
-        conn.close()
+        with get_db_connection(self.db_path) as conn:
+            cursor = conn.cursor()
+            
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS trades (
+                    id TEXT PRIMARY KEY,
+                    order_id TEXT,
+                    symbol TEXT,
+                    strategy TEXT,
+                    entry_price REAL,
+                    exit_price REAL,
+                    quantity INTEGER,
+                    entry_time TEXT,
+                    exit_time TEXT,
+                    pnl REAL,
+                    status TEXT,
+                    confidence REAL,
+                    max_loss REAL,
+                    expected_return REAL,
+                    margin REAL
+                )
+            ''')
+            
+            conn.commit()
     
     # ==================== ADD TRADE ====================
     
@@ -96,32 +151,34 @@ class UnifiedTradeManager:
             return False
     
     def _add_to_db(self, trade: Trade):
-        """Add trade to SQLite database"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
+        """Add trade to SQLite database with validation"""
+        # Validate inputs
+        symbol = validate_symbol(trade.symbol)
         
-        cursor.execute('''
-            INSERT INTO trades 
-            (id, order_id, symbol, strategy, entry_price, quantity, entry_time, 
-             status, confidence, max_loss, expected_return, margin)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (
-            trade.id,
-            trade.id,  # order_id same as id for now
-            trade.symbol,
-            trade.strategy,
-            trade.entry_price,
-            trade.quantity,
-            trade.entry_time.isoformat(),
-            trade.status,
-            trade.confidence,
-            trade.max_loss,
-            trade.expected_return,
-            trade.margin
-        ))
-        
-        conn.commit()
-        conn.close()
+        with get_db_connection(self.db_path) as conn:
+            cursor = conn.cursor()
+            
+            cursor.execute('''
+                INSERT INTO trades 
+                (id, order_id, symbol, strategy, entry_price, quantity, entry_time, 
+                 status, confidence, max_loss, expected_return, margin)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                trade.id,
+                trade.id,  # order_id same as id for now
+                symbol,
+                trade.strategy,
+                trade.entry_price,
+                trade.quantity,
+                trade.entry_time.isoformat() if trade.entry_time else None,
+                trade.status,
+                trade.confidence,
+                trade.max_loss,
+                trade.expected_return,
+                trade.margin
+            ))
+            
+            conn.commit()
     
     def _add_to_json(self, trade: Trade):
         """Add trade to JSON state file"""
@@ -170,21 +227,20 @@ class UnifiedTradeManager:
     
     def _close_in_db(self, trade_id: str, exit_price: float, 
                      exit_time: datetime, pnl: float):
-        """Close trade in SQLite"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
-        cursor.execute('''
-            UPDATE trades 
-            SET status = 'CLOSED', 
-                exit_price = ?, 
-                exit_time = ?, 
-                pnl = ?
-            WHERE id = ? AND status = 'OPEN'
-        ''', (exit_price, exit_time.isoformat(), pnl, trade_id))
-        
-        conn.commit()
-        conn.close()
+        """Close trade in SQLite with timeout protection"""
+        with get_db_connection(self.db_path) as conn:
+            cursor = conn.cursor()
+            
+            cursor.execute('''
+                UPDATE trades 
+                SET status = 'CLOSED', 
+                    exit_price = ?, 
+                    exit_time = ?, 
+                    pnl = ?
+                WHERE id = ? AND status = 'OPEN'
+            ''', (exit_price, exit_time.isoformat() if exit_time else None, pnl, trade_id))
+            
+            conn.commit()
     
     def _close_in_json(self, trade_id: str, exit_price: float,
                        exit_time: datetime, pnl: float):
@@ -204,44 +260,54 @@ class UnifiedTradeManager:
     
     # ==================== GET TRADES ====================
     
-    def get_open_trades(self) -> List[Trade]:
-        """Get all open trades (from DB, source of truth)"""
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
+    def get_open_trades(self, limit: int = 100) -> List[Trade]:
+        """Get all open trades (from DB, source of truth) with limit"""
+        limit = validate_limit(limit)
         
-        cursor.execute("SELECT * FROM trades WHERE status = 'OPEN'")
-        rows = cursor.fetchall()
-        conn.close()
-        
-        return [self._row_to_trade(row) for row in rows]
+        with get_db_connection(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            
+            cursor.execute(
+                "SELECT * FROM trades WHERE status = 'OPEN' LIMIT ?",
+                (limit,)
+            )
+            rows = cursor.fetchall()
+            
+            return [self._row_to_trade(row) for row in rows]
     
     def get_closed_trades(self, limit: int = 100) -> List[Trade]:
-        """Get closed trades"""
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
+        """Get closed trades with limit"""
+        limit = validate_limit(limit)
         
-        cursor.execute(
-            "SELECT * FROM trades WHERE status = 'CLOSED' ORDER BY exit_time DESC LIMIT ?",
-            (limit,)
-        )
-        rows = cursor.fetchall()
-        conn.close()
-        
-        return [self._row_to_trade(row) for row in rows]
+        with get_db_connection(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            
+            cursor.execute(
+                "SELECT * FROM trades WHERE status = 'CLOSED' ORDER BY exit_time DESC LIMIT ?",
+                (limit,)
+            )
+            rows = cursor.fetchall()
+            
+            return [self._row_to_trade(row) for row in rows]
     
-    def get_all_trades(self) -> List[Trade]:
-        """Get all trades"""
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
+    def get_all_trades(self, limit: int = 100, offset: int = 0) -> List[Trade]:
+        """Get all trades with pagination support"""
+        limit = validate_limit(limit)
+        offset = validate_offset(offset)
         
-        cursor.execute("SELECT * FROM trades ORDER BY entry_time DESC")
-        rows = cursor.fetchall()
-        conn.close()
-        
-        return [self._row_to_trade(row) for row in rows]
+        with get_db_connection(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            
+            cursor.execute(
+                "SELECT * FROM trades ORDER BY entry_time DESC LIMIT ? OFFSET ?",
+                (limit, offset)
+            )
+            rows = cursor.fetchall()
+            
+            return [self._row_to_trade(row) for row in rows]
     
     def _row_to_trade(self, row: sqlite3.Row) -> Trade:
         """Convert DB row to Trade object"""
@@ -272,37 +338,43 @@ class UnifiedTradeManager:
             state = self._load_json_state()
             json_trades = state.get('trades', [])
             
-            conn = sqlite3.connect(self.db_path)
-            cursor = conn.cursor()
-            
-            # Clear existing open trades from DB
-            cursor.execute("DELETE FROM trades WHERE status = 'OPEN'")
-            
-            # Re-insert from JSON
-            for t in json_trades:
-                if t.get('status') == 'OPEN':
-                    cursor.execute('''
-                        INSERT OR REPLACE INTO trades 
-                        (id, order_id, symbol, strategy, entry_price, quantity, 
-                         entry_time, status, confidence, max_loss, expected_return, margin)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ''', (
-                        t.get('order_id'),
-                        t.get('order_id'),
-                        t.get('symbol'),
-                        t.get('strategy'),
-                        t.get('entry_price'),
-                        t.get('quantity'),
-                        t.get('timestamp'),
-                        t.get('status'),
-                        t.get('confidence'),
-                        t.get('max_loss'),
-                        t.get('expected_return'),
-                        t.get('margin')
-                    ))
-            
-            conn.commit()
-            conn.close()
+            with get_db_connection(self.db_path) as conn:
+                cursor = conn.cursor()
+                
+                # Clear existing open trades from DB
+                cursor.execute("DELETE FROM trades WHERE status = 'OPEN'")
+                
+                # Re-insert from JSON
+                for t in json_trades:
+                    if t.get('status') == 'OPEN':
+                        # Validate symbol before insert
+                        try:
+                            symbol = validate_symbol(t.get('symbol', ''))
+                        except ValueError:
+                            logger.warning(f"Skipping trade with invalid symbol: {t}")
+                            continue
+                        
+                        cursor.execute('''
+                            INSERT OR REPLACE INTO trades 
+                            (id, order_id, symbol, strategy, entry_price, quantity, 
+                             entry_time, status, confidence, max_loss, expected_return, margin)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ''', (
+                            t.get('order_id'),
+                            t.get('order_id'),
+                            symbol,
+                            t.get('strategy'),
+                            t.get('entry_price'),
+                            t.get('quantity'),
+                            t.get('timestamp'),
+                            t.get('status'),
+                            t.get('confidence'),
+                            t.get('max_loss'),
+                            t.get('expected_return'),
+                            t.get('margin')
+                        ))
+                
+                conn.commit()
             
             logger.info(f"Synced {len(json_trades)} trades from JSON to DB")
             return True
@@ -361,12 +433,11 @@ class UnifiedTradeManager:
     def clear_all(self) -> bool:
         """Clear all trades from both stores"""
         try:
-            # Clear DB
-            conn = sqlite3.connect(self.db_path)
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM trades")
-            conn.commit()
-            conn.close()
+            # Clear DB with timeout
+            with get_db_connection(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM trades")
+                conn.commit()
             
             # Clear JSON
             state = {
