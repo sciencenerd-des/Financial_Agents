@@ -4,10 +4,15 @@ Mission Control FastAPI Backend
 API wrapper for trading metrics, P&L calculations, and risk analysis
 """
 
-from fastapi import FastAPI, HTTPException
+import os
+from fastapi import FastAPI, HTTPException, Security, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.security import APIKeyHeader
 from contextlib import asynccontextmanager
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
 import uvicorn
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +23,21 @@ from data_store import DataStore
 # Global data store instance and thread pool
 data_store: DataStore = None
 thread_pool = ThreadPoolExecutor(max_workers=4)
+
+# Rate limiting setup
+limiter = Limiter(key_func=get_remote_address)
+
+# API Key authentication setup
+API_KEY = os.getenv('API_KEY')
+api_key_header = APIKeyHeader(name='X-API-Key', auto_error=False)
+
+def verify_api_key(api_key: str = Security(api_key_header)):
+    """Verify the API key from X-API-Key header"""
+    if not API_KEY:
+        raise HTTPException(status_code=500, detail='API_KEY not configured on server')
+    if api_key != API_KEY:
+        raise HTTPException(status_code=401, detail='Invalid or missing API key')
+    return api_key
 
 
 def get_data_store() -> DataStore:
@@ -51,6 +71,10 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+# Add rate limiting
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
 # CORS for localhost:3000, 3001, 3002, 3010
 app.add_middleware(
     CORSMiddleware,
@@ -69,7 +93,8 @@ def run_sync(func, *args, **kwargs):
 
 
 @app.get("/api/v1/trades")
-async def get_trades(status: str = None):
+@limiter.limit("100/minute")
+async def get_trades(request: Request, status: str = None, api_key: str = Depends(verify_api_key)):
     """
     Get trading data with optional status filter.
     

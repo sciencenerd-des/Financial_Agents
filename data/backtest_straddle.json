@@ -1,34 +1,23 @@
 {
   "strategy": "sample_straddle_strategy",
   "total_trades": 7,
-  "winning_trades": 5,
-  "losing_trades": 2,
-  "win_rate": 71.42857142857143,
-  "total_pnl": 5015.000079305174,
-  "avg_pnl_per_trade": 716.428582757882,
-  "max_drawdown": 1.1530305586030951,
-  "sharpe_ratio": 9.706491434093278,
+  "winning_trades": 2,
+  "losing_trades": 5,
+  "win_rate": 28.57142857142857,
+  "total_pnl": -1424.016578101892,
+  "avg_pnl_per_trade": -203.43093972884176,
+  "max_drawdown": 1.9024769142228324,
+  "sharpe_ratio": -5.14999607226764,
   "trades": [
-    {
-      "entry_time": "2026-01-19 00:00:00",
-      "exit_time": "2026-01-20 00:00:00",
-      "symbol": "NIFTY",
-      "strategy": "sample_straddle_strategy",
-      "entry_price": 22541.582046292453,
-      "exit_price": 22324.07413276025,
-      "quantity": 50,
-      "pnl": 1033.8002439585023,
-      "status": "closed"
-    },
     {
       "entry_time": "2026-01-20 00:00:00",
       "exit_time": "2026-01-21 00:00:00",
       "symbol": "NIFTY",
       "strategy": "sample_straddle_strategy",
-      "entry_price": 22258.819502657698,
-      "exit_price": 22240.33804754695,
+      "entry_price": 22063.4829795751,
+      "exit_price": 22615.846503862234,
       "quantity": 50,
-      "pnl": 2132.2787932327305,
+      "pnl": -330.40457671341426,
       "status": "closed"
     },
     {
@@ -36,10 +25,10 @@
       "exit_time": "2026-01-22 00:00:00",
       "symbol": "NIFTY",
       "strategy": "sample_straddle_strategy",
-      "entry_price": 21749.664955459622,
-      "exit_price": 22380.123325942182,
+      "entry_price": 22587.845042138146,
+      "exit_price": 22790.660767342644,
       "quantity": 50,
-      "pnl": -787.9390017869348,
+      "pnl": -482.99729434000994,
       "status": "closed"
     },
     {
@@ -47,10 +36,10 @@
       "exit_time": "2026-01-23 00:00:00",
       "symbol": "NIFTY",
       "strategy": "sample_straddle_strategy",
-      "entry_price": 22694.144400605684,
-      "exit_price": 22413.854331043913,
+      "entry_price": 21878.53414408223,
+      "exit_price": 21828.758267405326,
       "quantity": 50,
-      "pnl": 713.4093077533638,
+      "pnl": 789.4008595612897,
       "status": "closed"
     },
     {
@@ -58,10 +47,10 @@
       "exit_time": "2026-01-24 00:00:00",
       "symbol": "NIFTY",
       "strategy": "sample_straddle_strategy",
-      "entry_price": 21505.899780752097,
-      "exit_price": 21220.283741040887,
+      "entry_price": 21646.304179938877,
+      "exit_price": 21299.58539699638,
       "quantity": 50,
-      "pnl": -1115.0067233778616,
+      "pnl": -1130.022644349653,
       "status": "closed"
     },
     {
@@ -69,10 +58,10 @@
       "exit_time": "2026-01-25 00:00:00",
       "symbol": "NIFTY",
       "strategy": "sample_straddle_strategy",
-      "entry_price": 22210.319249734865,
-      "exit_price": 22834.786700124692,
+      "entry_price": 22241.193578808434,
+      "exit_price": 22328.394178428454,
       "quantity": 50,
-      "pnl": 2135.9708994462944,
+      "pnl": -717.7881143609258,
       "status": "closed"
     },
     {
@@ -80,10 +69,21 @@
       "exit_time": "2026-01-26 00:00:00",
       "symbol": "NIFTY",
       "strategy": "sample_straddle_strategy",
-      "entry_price": 22446.05681321064,
-      "exit_price": 22430.624921962397,
+      "entry_price": 22412.066858350834,
+      "exit_price": 22294.68370666655,
       "quantity": 50,
-      "pnl": 902.486560079079,
+      "pnl": -30.665144020127876,
+      "status": "closed"
+    },
+    {
+      "entry_time": "2026-01-26 00:00:00",
+      "exit_time": "2026-01-27 00:00:00",
+      "symbol": "NIFTY",
+      "strategy": "sample_straddle_strategy",
+      "entry_price": 23001.86434041337,
+      "exit_price": 23212.02206309215,
+      "quantity": 50,
+      "pnl": 478.46033612094914,
       "status": "closed"
     }
   ]

@@ -62,9 +62,17 @@ MIN_BUDGET_HOURLY = 30  # $/hour
 MIN_BUDGET_FIXED = 500  # $ total
 MAX_BUDGET_FIXED = 5000  # $ total
 
-# Telegram config
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8598258268:AAEksk2RhggxV3EL6tlkngkRgomOyyUM0f8")
-TELEGRAM_USER_ID = os.getenv("TELEGRAM_USER_ID", "1824313419")
+# Telegram config - NO FALLBACKS for security
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+TELEGRAM_USER_ID = os.getenv("TELEGRAM_USER_ID")
+
+# Validate required environment variables
+def validate_environment():
+    """Validate that all required environment variables are set."""
+    required = ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_USER_ID']
+    missing = [var for var in required if not os.getenv(var)]
+    if missing:
+        raise RuntimeError(f"Missing required environment variables: {', '.join(missing)}")
 
 # Scoring weights
 WEIGHTS = {
@@ -279,6 +287,9 @@ async def scan_and_alert():
 
 async def main():
     """Entry point."""
+    # Validate environment before doing anything
+    validate_environment()
+    
     await scan_and_alert()
 
 

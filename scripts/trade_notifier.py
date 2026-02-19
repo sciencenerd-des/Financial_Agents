@@ -11,9 +11,19 @@ from datetime import datetime
 from typing import Dict, Optional
 import aiohttp
 
-# Telegram config
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8598258268:AAEksk2RhggxV3EL6tlkngkRgomOyyUM0f8")
-TELEGRAM_USER_ID = os.getenv("TELEGRAM_USER_ID", "1824313419")
+# Telegram config - NO FALLBACKS for security
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+TELEGRAM_USER_ID = os.getenv("TELEGRAM_USER_ID")
+
+# Validate required environment variables
+def validate_environment():
+    """Validate that all required environment variables are set."""
+    required = ['TELEGRAM_BOT_TOKEN']
+    missing = [var for var in required if not os.getenv(var)]
+    if missing:
+        raise RuntimeError(f"Missing required environment variables: {', '.join(missing)}")
+    if not TELEGRAM_USER_ID:
+        raise RuntimeError("TELEGRAM_USER_ID environment variable is required")
 
 # Trading config
 PAPER_TRADING = os.getenv("PAPER_TRADING", "true").lower() == "true"
@@ -80,6 +90,9 @@ async def send_trade_alert(trade_data: Dict) -> bool:
 
 async def main():
     """Entry point - can be called with trade data."""
+    # Validate environment before doing anything
+    validate_environment()
+    
     # If called with JSON argument, parse it
     if len(sys.argv) > 1:
         try:

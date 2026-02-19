@@ -47,11 +47,10 @@ AUTO_APPROVAL_RULES = {
     'blocked_symbols': []          # Blacklist (empty = none)
 }
 
-# Load from environment with validation
+# Load from environment - NO FALLBACK for security
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
 if not TELEGRAM_CHAT_ID:
-    print("⚠️  Warning: TELEGRAM_CHAT_ID not set, using default")
-    TELEGRAM_CHAT_ID = "1824313419"  # Fallback for development
+    raise RuntimeError("TELEGRAM_CHAT_ID environment variable is required")
 
 
 class CircuitBreaker:

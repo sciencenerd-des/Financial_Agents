@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 
 from pydantic import Field
@@ -12,7 +13,7 @@ class Settings(BaseSettings):
     app_env: str = "dev"
     service_name: str = "financial-agents"
 
-    redis_url: str = "redis://localhost:6379/0"
+    redis_url: str = os.getenv("REDIS_URL", "redis://localhost:6379/0")
     database_url: str = "sqlite+aiosqlite:///./workflows.db"
     use_sql_workflow_repo: bool = False
 

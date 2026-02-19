@@ -1,0 +1,10 @@
+# Financial Agents - Daily Backtest Cron Configuration
+# Runs weekdays only (Mon-Fri) at 6:30 AM IST
+# Timeout increased to 180 seconds for safety
+
+# Daily backtest for NIFTY and BANKNIFTY
+30 6 * * 1-5 cd ~/Developer/Financial_Agents/scripts && timeout 180 python3 backtest.py --symbol NIFTY --days 15 --capital 100000 --output ~/Developer/Financial_Agents/backtest_results/nifty_daily.json >> ~/Developer/Financial_Agents/logs/backtest_nifty.log 2>&1
+35 6 * * 1-5 cd ~/Developer/Financial_Agents/scripts && timeout 180 python3 backtest.py --symbol BANKNIFTY --days 15 --capital 100000 --output ~/Developer/Financial_Agents/backtest_results/banknifty_daily.json >> ~/Developer/Financial_Agents/logs/backtest_banknifty.log 2>&1
+
+# Weekly summary on Fridays at 7:00 AM
+0 7 * * 5 cd ~/Developer/Financial_Agents/scripts && timeout 180 python3 backtest.py --symbol NIFTY --days 15 --capital 100000 --output ~/Developer/Financial_Agents/backtest_results/weekly_summary.json >> ~/Developer/Financial_Agents/logs/backtest_weekly.log 2>&1
