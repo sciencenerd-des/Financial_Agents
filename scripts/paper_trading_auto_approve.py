@@ -27,7 +27,7 @@ MAX_TOTAL_RUNTIME = 55.0  # hard limit to stay under 60s cron timeout
 
 # Auto-approval rules - RISK REWARD UPDATED TO 1.85
 AUTO_APPROVAL_RULES = {
-    'min_confidence': 0.85,       # 85% confidence threshold
+    'min_confidence': 0.90,       # UPDATED: 90% confidence threshold (was 85%)
     'min_risk_reward': 1.85,      # UPDATED: R:R must be >= 1.85 (was 1.5)
     'max_position_size': 0.10,    # Max 10% of capital per trade
     'allowed_strategies': [        # Whitelist strategies
