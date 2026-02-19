@@ -207,6 +207,394 @@ async def fetch_groww_context() -> dict | None:
         return None
 
 
+async def fetch_us_market_context() -> dict:
+    """Fetch US market overnight data using yfinance.
+    
+    Covers:
+    - SPX (S&P 500) via SPY ETF
+    - NDX (Nasdaq 100) via QQQ ETF  
+    - DJI (Dow Jones) via DIA ETF
+    - VIX (Volatility Index)
+    - Key stocks: AAPL, MSFT, TSLA, NVDA
+    
+    Returns:
+        dict: US market context with close prices, changes, and sentiment indicators
+    """
+    import pandas as pd
+    
+    # Define tickers for US markets
+    us_tickers = {
+        # Index ETFs
+        "SPY": "sp500_etf",
+        "QQQ": "nasdaq_etf", 
+        "DIA": "dow_etf",
+        "^VIX": "vix",
+        # Key stocks
+        "AAPL": "aapl",
+        "MSFT": "msft",
+        "TSLA": "tsla",
+        "NVDA": "nvda",
+    }
+    
+    out: dict = {
+        "indices": {},
+        "key_stocks": {},
+        "sentiment": {},
+        "futures": {},
+    }
+    
+    # Fetch index data
+    for ticker, key in [("SPY", "sp500"), ("QQQ", "nasdaq"), ("DIA", "dow"), ("^VIX", "vix")]:
+        try:
+            def fetch_ticker_data(symbol):
+                t = yf.Ticker(symbol)
+                hist = t.history(period="5d", interval="1d", auto_adjust=False)
+                info = t.info if hasattr(t, 'info') else {}
+                return hist, info
+            
+            hist, info = await asyncio.to_thread(fetch_ticker_data, ticker)
+            
+            if len(hist) >= 2:
+                prior = hist.iloc[-2]
+                latest = hist.iloc[-1]
+            else:
+                prior = hist.iloc[-1]
+                latest = hist.iloc[-1]
+            
+            change = float(latest["Close"] - prior["Close"])
+            change_pct = float((change / prior["Close"]) * 100) if prior["Close"] else 0.0
+            
+            out["indices"][key] = {
+                "symbol": ticker,
+                "last_price": float(latest["Close"]),
+                "prior_close": float(prior["Close"]),
+                "change": change,
+                "change_pct": change_pct,
+                "volume": int(latest.get("Volume", 0)),
+            }
+        except Exception as e:
+            print(f"[US Market] Failed to fetch {ticker}: {e}")
+            out["indices"][key] = {"error": str(e)}
+    
+    # Fetch key stocks
+    for ticker, key in [("AAPL", "apple"), ("MSFT", "microsoft"), ("TSLA", "tesla"), ("NVDA", "nvidia")]:
+        try:
+            def fetch_stock_data(symbol):
+                t = yf.Ticker(symbol)
+                hist = t.history(period="5d", interval="1d", auto_adjust=False)
+                return hist
+            
+            hist = await asyncio.to_thread(fetch_stock_data, ticker)
+            
+            if len(hist) >= 2:
+                prior = hist.iloc[-2]
+                latest = hist.iloc[-1]
+            else:
+                prior = hist.iloc[-1]
+                latest = hist.iloc[-1]
+            
+            change = float(latest["Close"] - prior["Close"])
+            change_pct = float((change / prior["Close"]) * 100) if prior["Close"] else 0.0
+            
+            out["key_stocks"][key] = {
+                "symbol": ticker,
+                "last_price": float(latest["Close"]),
+                "change_pct": change_pct,
+                "change": change,
+            }
+        except Exception as e:
+            print(f"[US Market] Failed to fetch {ticker}: {e}")
+            out["key_stocks"][key] = {"error": str(e)}
+    
+    # Calculate sentiment indicators
+    try:
+        vix_level = out["indices"].get("vix", {}).get("last_price", 20)
+        spx_change = out["indices"].get("sp500", {}).get("change_pct", 0)
+        nasdaq_change = out["indices"].get("nasdaq", {}).get("change_pct", 0)
+        
+        # VIX sentiment
+        if vix_level < 15:
+            vix_sentiment = "complacent"
+        elif vix_level < 20:
+            vix_sentiment = "normal"
+        elif vix_level < 25:
+            vix_sentiment = "elevated"
+        else:
+            vix_sentiment = "fear"
+        
+        # Market direction sentiment
+        if spx_change > 1.5:
+            direction = "strong_bullish"
+        elif spx_change > 0.5:
+            direction = "bullish"
+        elif spx_change < -1.5:
+            direction = "strong_bearish"
+        elif spx_change < -0.5:
+            direction = "bearish"
+        else:
+            direction = "neutral"
+        
+        # Tech momentum (Nasdaq relative to SPX)
+        tech_momentum = nasdaq_change - spx_change
+        
+        out["sentiment"] = {
+            "vix_level": vix_level,
+            "vix_sentiment": vix_sentiment,
+            "direction": direction,
+            "spx_change_pct": spx_change,
+            "nasdaq_change_pct": nasdaq_change,
+            "tech_momentum": tech_momentum,
+        }
+    except Exception as e:
+        print(f"[US Market] Failed to calculate sentiment: {e}")
+        out["sentiment"] = {"error": str(e)}
+    
+    # Fetch futures data (using E-mini S&P 500 futures as proxy)
+    try:
+        def fetch_futures():
+            # E-mini S&P 500 futures (front month)
+            es_ticker = yf.Ticker("ES=F")
+            es_hist = es_ticker.history(period="2d", interval="1d", auto_adjust=False)
+            
+            # E-mini Nasdaq futures
+            nq_ticker = yf.Ticker("NQ=F")
+            nq_hist = nq_ticker.history(period="2d", interval="1d", auto_adjust=False)
+            
+            return es_hist, nq_hist
+        
+        es_hist, nq_hist = await asyncio.to_thread(fetch_futures)
+        
+        if len(es_hist) >= 1:
+            out["futures"]["sp500_emini"] = {
+                "last_price": float(es_hist.iloc[-1]["Close"]),
+                "change_pct": float((es_hist.iloc[-1]["Close"] - es_hist.iloc[-1]["Open"]) / es_hist.iloc[-1]["Open"] * 100) if len(es_hist) >= 1 else 0,
+            }
+        if len(nq_hist) >= 1:
+            out["futures"]["nasdaq_emini"] = {
+                "last_price": float(nq_hist.iloc[-1]["Close"]),
+                "change_pct": float((nq_hist.iloc[-1]["Close"] - nq_hist.iloc[-1]["Open"]) / nq_hist.iloc[-1]["Open"] * 100) if len(nq_hist) >= 1 else 0,
+            }
+    except Exception as e:
+        print(f"[US Market] Failed to fetch futures: {e}")
+    
+    print(f"[US Market] Fetched context: indices={list(out['indices'].keys())}, stocks={list(out['key_stocks'].keys())}")
+    return out
+
+
+async def fetch_european_market_context() -> dict:
+    """Fetch European market data using yfinance.
+    
+    Covers:
+    - DAX (Germany) via EWG ETF and ^GDAXI
+    - FTSE 100 (UK) via EWU ETF and ^FTSE
+    - CAC 40 (France) via EWQ ETF and ^FCHI
+    - STOXX 50 (Europe) via FEZ ETF
+    - EUR/USD and GBP/USD currency pairs
+    
+    Returns:
+        dict: European market context with close prices, changes, and currency impact
+    """
+    
+    out: dict = {
+        "indices": {},
+        "currencies": {},
+        "sentiment": {},
+    }
+    
+    # Define tickers for European markets
+    # Using ETFs as proxies for indices (more reliable for recent data)
+    eu_tickers = {
+        "EWG": ("dax", "Germany"),  # Germany ETF
+        "EWU": ("ftse", "UK"),      # UK ETF
+        "EWQ": ("cac", "France"),   # France ETF
+        "FEZ": ("stoxx50", "Eurozone"),  # Euro Stoxx 50 ETF
+    }
+    
+    # Fetch index data via ETFs
+    for ticker, (key, country) in eu_tickers.items():
+        try:
+            def fetch_ticker_data(symbol):
+                t = yf.Ticker(symbol)
+                hist = t.history(period="5d", interval="1d", auto_adjust=False)
+                return hist
+            
+            hist = await asyncio.to_thread(fetch_ticker_data, ticker)
+            
+            if len(hist) >= 2:
+                prior = hist.iloc[-2]
+                latest = hist.iloc[-1]
+            else:
+                prior = hist.iloc[-1]
+                latest = hist.iloc[-1]
+            
+            change = float(latest["Close"] - prior["Close"])
+            change_pct = float((change / prior["Close"]) * 100) if prior["Close"] else 0.0
+            
+            out["indices"][key] = {
+                "symbol": ticker,
+                "country": country,
+                "last_price": float(latest["Close"]),
+                "prior_close": float(prior["Close"]),
+                "change": change,
+                "change_pct": change_pct,
+                "volume": int(latest.get("Volume", 0)),
+            }
+        except Exception as e:
+            print(f"[EU Market] Failed to fetch {ticker}: {e}")
+            out["indices"][key] = {"error": str(e), "country": country}
+    
+    # Try fetching actual indices as backup (may have delayed data)
+    try:
+        def fetch_indices():
+            dax = yf.Ticker("^GDAXI").history(period="5d", interval="1d", auto_adjust=False)
+            ftse = yf.Ticker("^FTSE").history(period="5d", interval="1d", auto_adjust=False)
+            cac = yf.Ticker("^FCHI").history(period="5d", interval="1d", auto_adjust=False)
+            return dax, ftse, cac
+        
+        dax_hist, ftse_hist, cac_hist = await asyncio.to_thread(fetch_indices)
+        
+        if len(dax_hist) >= 2 and "dax" in out["indices"]:
+            out["indices"]["dax"]["index_value"] = float(dax_hist.iloc[-1]["Close"])
+            out["indices"]["dax"]["index_change_pct"] = float((dax_hist.iloc[-1]["Close"] - dax_hist.iloc[-2]["Close"]) / dax_hist.iloc[-2]["Close"] * 100)
+        
+        if len(ftse_hist) >= 2 and "ftse" in out["indices"]:
+            out["indices"]["ftse"]["index_value"] = float(ftse_hist.iloc[-1]["Close"])
+            out["indices"]["ftse"]["index_change_pct"] = float((ftse_hist.iloc[-1]["Close"] - ftse_hist.iloc[-2]["Close"]) / ftse_hist.iloc[-2]["Close"] * 100)
+        
+        if len(cac_hist) >= 2 and "cac" in out["indices"]:
+            out["indices"]["cac"]["index_value"] = float(cac_hist.iloc[-1]["Close"])
+            out["indices"]["cac"]["index_change_pct"] = float((cac_hist.iloc[-1]["Close"] - cac_hist.iloc[-2]["Close"]) / cac_hist.iloc[-2]["Close"] * 100)
+            
+    except Exception as e:
+        print(f"[EU Market] Failed to fetch index values: {e}")
+    
+    # Fetch currency pairs
+    try:
+        def fetch_currencies():
+            eurusd = yf.Ticker("EURUSD=X").history(period="5d", interval="1d", auto_adjust=False)
+            gbpusd = yf.Ticker("GBPUSD=X").history(period="5d", interval="1d", auto_adjust=False)
+            return eurusd, gbpusd
+        
+        eur_hist, gbp_hist = await asyncio.to_thread(fetch_currencies)
+        
+        if len(eur_hist) >= 2:
+            eur_change_pct = float((eur_hist.iloc[-1]["Close"] - eur_hist.iloc[-2]["Close"]) / eur_hist.iloc[-2]["Close"] * 100)
+            out["currencies"]["eur_usd"] = {
+                "rate": float(eur_hist.iloc[-1]["Close"]),
+                "change_pct": eur_change_pct,
+                "trend": "strengthening" if eur_change_pct > 0.1 else "weakening" if eur_change_pct < -0.1 else "stable",
+            }
+        
+        if len(gbp_hist) >= 2:
+            gbp_change_pct = float((gbp_hist.iloc[-1]["Close"] - gbp_hist.iloc[-2]["Close"]) / gbp_hist.iloc[-2]["Close"] * 100)
+            out["currencies"]["gbp_usd"] = {
+                "rate": float(gbp_hist.iloc[-1]["Close"]),
+                "change_pct": gbp_change_pct,
+                "trend": "strengthening" if gbp_change_pct > 0.1 else "weakening" if gbp_change_pct < -0.1 else "stable",
+            }
+    except Exception as e:
+        print(f"[EU Market] Failed to fetch currencies: {e}")
+    
+    # Calculate European sentiment
+    try:
+        # Average change across major markets
+        changes = []
+        for idx in ["dax", "ftse", "cac", "stoxx50"]:
+            if idx in out["indices"] and "change_pct" in out["indices"][idx]:
+                changes.append(out["indices"][idx]["change_pct"])
+        
+        avg_change = sum(changes) / len(changes) if changes else 0
+        
+        if avg_change > 1.0:
+            sentiment = "strong_bullish"
+        elif avg_change > 0.3:
+            sentiment = "bullish"
+        elif avg_change < -1.0:
+            sentiment = "strong_bearish"
+        elif avg_change < -0.3:
+            sentiment = "bearish"
+        else:
+            sentiment = "neutral"
+        
+        # Currency impact (stronger EUR/GBP can impact exporters)
+        eur_trend = out["currencies"].get("eur_usd", {}).get("trend", "stable")
+        gbp_trend = out["currencies"].get("gbp_usd", {}).get("trend", "stable")
+        
+        out["sentiment"] = {
+            "average_change_pct": avg_change,
+            "direction": sentiment,
+            "euro_strength": eur_trend,
+            "pound_strength": gbp_trend,
+        }
+    except Exception as e:
+        print(f"[EU Market] Failed to calculate sentiment: {e}")
+        out["sentiment"] = {"error": str(e)}
+    
+    print(f"[EU Market] Fetched context: indices={list(out['indices'].keys())}, currencies={list(out['currencies'].keys())}")
+    return out
+
+
+async def fetch_global_market_summary() -> dict:
+    """Aggregate all global market data including US, Europe, and Asia.
+    
+    Returns:
+        dict: Comprehensive global market context with correlation analysis
+    """
+    us_data = await fetch_us_market_context()
+    europe_data = await fetch_european_market_context()
+    
+    # Calculate global correlations and overnight gap analysis
+    global_sentiment = {
+        "us": us_data.get("sentiment", {}),
+        "europe": europe_data.get("sentiment", {}),
+    }
+    
+    # Determine global market direction
+    us_direction = us_data.get("sentiment", {}).get("direction", "neutral")
+    eu_direction = europe_data.get("sentiment", {}).get("direction", "neutral")
+    
+    # Simple consensus logic
+    bullish_signals = sum([
+        1 if us_direction in ["bullish", "strong_bullish"] else 0,
+        1 if eu_direction in ["bullish", "strong_bullish"] else 0,
+    ])
+    bearish_signals = sum([
+        1 if us_direction in ["bearish", "strong_bearish"] else 0,
+        1 if eu_direction in ["bearish", "strong_bearish"] else 0,
+    ])
+    
+    if bullish_signals > bearish_signals:
+        global_direction = "risk_on"
+    elif bearish_signals > bullish_signals:
+        global_direction = "risk_off"
+    else:
+        global_direction = "mixed"
+    
+    # Overnight gap risk assessment based on VIX
+    vix_level = us_data.get("sentiment", {}).get("vix_level", 20)
+    gap_risk = "high" if vix_level > 25 else "elevated" if vix_level > 20 else "normal"
+    
+    return {
+        "us": us_data,
+        "europe": europe_data,
+        "global_sentiment": global_sentiment,
+        "global_direction": global_direction,
+        "overnight_gap_risk": gap_risk,
+        "vix_level": vix_level,
+    }
+
+
+async def fetch_asia_market_context() -> dict:
+    """Fetch Asian market data (placeholder for existing implementation)."""
+    # This is a placeholder - the actual Asia context comes from the Indian market data
+    # Could be extended to include Nikkei, Hang Seng, etc.
+    return {
+        "indices": {},
+        "sentiment": {},
+        "note": "Asia data integrated via Indian market context",
+    }
+
+
 async def fetch_yf_context() -> dict:
     mapping = {
         "NIFTY": "^NSEI",
@@ -272,6 +660,9 @@ async def run(capital_inr: int = 2000, per_strategy_timeout: int = 120) -> dict:
     expiries = next_thursday_list(4)
     primary_expiry = expiries[0]
 
+    # Fetch global market data (US and European markets) in parallel with Indian market data
+    global_market_task = asyncio.create_task(fetch_global_market_summary())
+
     # Try Groww first, fallback to yfinance
     market_context = await fetch_groww_context()
     data_source = "groww"
@@ -300,6 +691,16 @@ async def run(capital_inr: int = 2000, per_strategy_timeout: int = 120) -> dict:
         }
 
     groww_snap = await asyncio.wait_for(provider.snapshot(["NIFTY", "BANKNIFTY"], expiry=primary_expiry), timeout=60)
+
+    # Get global market data (should be ready by now)
+    try:
+        global_market_context = await asyncio.wait_for(global_market_task, timeout=30)
+        print(f"[Global Markets] US direction: {global_market_context.get('us', {}).get('sentiment', {}).get('direction', 'unknown')}")
+        print(f"[Global Markets] Europe direction: {global_market_context.get('europe', {}).get('sentiment', {}).get('direction', 'unknown')}")
+        print(f"[Global Markets] Global direction: {global_market_context.get('global_direction', 'unknown')}")
+    except Exception as e:
+        print(f"[Global Markets] Failed to fetch: {e}")
+        global_market_context = {"error": str(e)}
 
     snap_map = {row.get("symbol"): row for row in groww_snap}
     nifty_quote = snap_map.get("NIFTY", {}).get("quote", {})
@@ -540,6 +941,16 @@ async def run(capital_inr: int = 2000, per_strategy_timeout: int = 120) -> dict:
                             "nifty_gap_pct": nifty_gap_pct,
                             "indiavix_latest": vix_latest,
                         },
+                        "global_markets": {
+                            "us_direction": global_market_context.get("us", {}).get("sentiment", {}).get("direction"),
+                            "us_vix": global_market_context.get("us", {}).get("sentiment", {}).get("vix_level"),
+                            "us_spx_change": global_market_context.get("us", {}).get("sentiment", {}).get("spx_change_pct"),
+                            "us_nasdaq_change": global_market_context.get("us", {}).get("sentiment", {}).get("nasdaq_change_pct"),
+                            "europe_direction": global_market_context.get("europe", {}).get("sentiment", {}).get("direction"),
+                            "europe_avg_change": global_market_context.get("europe", {}).get("sentiment", {}).get("average_change_pct"),
+                            "global_direction": global_market_context.get("global_direction"),
+                            "overnight_gap_risk": global_market_context.get("overnight_gap_risk"),
+                        },
                         "tradability": tradability_result,
                     },
                 )
@@ -567,10 +978,37 @@ async def run(capital_inr: int = 2000, per_strategy_timeout: int = 120) -> dict:
             "indiavix_latest_close": market_context.get("INDIAVIX", {}).get("last_price", vix_latest if 'vix_latest' in dir() else 0),
         },
         "market_context": {
-            "nifty": market_context.get("NIFTY", {}),
-            "banknifty": market_context.get("BANKNIFTY", {}),
-            "indiavix": market_context.get("INDIAVIX", {}),
+            "india": {
+                "nifty": market_context.get("NIFTY", {}),
+                "banknifty": market_context.get("BANKNIFTY", {}),
+                "indiavix": market_context.get("INDIAVIX", {}),
+            },
+            "us": {
+                "spx_change": global_market_context.get("us", {}).get("sentiment", {}).get("spx_change_pct"),
+                "vix": global_market_context.get("us", {}).get("sentiment", {}).get("vix_level"),
+                "nasdaq_change": global_market_context.get("us", {}).get("sentiment", {}).get("nasdaq_change_pct"),
+                "key_stocks": {
+                    "aapl": global_market_context.get("us", {}).get("key_stocks", {}).get("apple", {}).get("change_pct"),
+                    "msft": global_market_context.get("us", {}).get("key_stocks", {}).get("microsoft", {}).get("change_pct"),
+                    "tsla": global_market_context.get("us", {}).get("key_stocks", {}).get("tesla", {}).get("change_pct"),
+                    "nvda": global_market_context.get("us", {}).get("key_stocks", {}).get("nvidia", {}).get("change_pct"),
+                },
+                "direction": global_market_context.get("us", {}).get("sentiment", {}).get("direction"),
+                "vix_sentiment": global_market_context.get("us", {}).get("sentiment", {}).get("vix_sentiment"),
+            },
+            "europe": {
+                "dax_change": global_market_context.get("europe", {}).get("indices", {}).get("dax", {}).get("change_pct"),
+                "ftse_change": global_market_context.get("europe", {}).get("indices", {}).get("ftse", {}).get("change_pct"),
+                "cac_change": global_market_context.get("europe", {}).get("indices", {}).get("cac", {}).get("change_pct"),
+                "stoxx50_change": global_market_context.get("europe", {}).get("indices", {}).get("stoxx50", {}).get("change_pct"),
+                "eur_usd": global_market_context.get("europe", {}).get("currencies", {}).get("eur_usd", {}).get("rate"),
+                "gbp_usd": global_market_context.get("europe", {}).get("currencies", {}).get("gbp_usd", {}).get("rate"),
+                "direction": global_market_context.get("europe", {}).get("sentiment", {}).get("direction"),
+            },
+            "global_direction": global_market_context.get("global_direction"),
+            "overnight_gap_risk": global_market_context.get("overnight_gap_risk"),
         },
+        "global_market_context_raw": global_market_context,
         "perception_regime": perception_result.regime_event.payload,
         "strategy_trials": runs,
         "ranked_top3": ranked[:3],

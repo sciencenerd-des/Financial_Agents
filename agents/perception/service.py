@@ -117,6 +117,108 @@ class PerceptionService:
         )
 
     @staticmethod
+    def analyze_global_context(global_market_data: dict[str, Any]) -> dict[str, Any]:
+        """Analyze global market context and its correlation with Indian markets.
+        
+        Args:
+            global_market_data: Dictionary containing US and European market data
+            
+        Returns:
+            Dictionary with global sentiment analysis and overnight gap assessment
+        """
+        us_sentiment = global_market_data.get("us", {}).get("sentiment", {})
+        eu_sentiment = global_market_data.get("europe", {}).get("sentiment", {})
+        
+        # Extract key metrics
+        vix_level = us_sentiment.get("vix_level", 20)
+        us_direction = us_sentiment.get("direction", "neutral")
+        us_spx_change = us_sentiment.get("spx_change_pct", 0)
+        us_nasdaq_change = us_sentiment.get("nasdaq_change_pct", 0)
+        tech_momentum = us_sentiment.get("tech_momentum", 0)
+        
+        eu_direction = eu_sentiment.get("direction", "neutral")
+        eu_avg_change = eu_sentiment.get("average_change_pct", 0)
+        
+        # Determine global correlation signal
+        bullish_signals = sum([
+            1 if us_direction in ["bullish", "strong_bullish"] else 0,
+            1 if eu_direction in ["bullish", "strong_bullish"] else 0,
+        ])
+        bearish_signals = sum([
+            1 if us_direction in ["bearish", "strong_bearish"] else 0,
+            1 if eu_direction in ["bearish", "strong_bearish"] else 0,
+        ])
+        
+        # Global risk sentiment
+        if bullish_signals > bearish_signals:
+            global_risk_sentiment = "risk_on"
+            india_corr_signal = "positive" if bullish_signals >= 2 else "moderate"
+        elif bearish_signals > bullish_signals:
+            global_risk_sentiment = "risk_off"
+            india_corr_signal = "negative" if bearish_signals >= 2 else "moderate"
+        else:
+            global_risk_sentiment = "mixed"
+            india_corr_signal = "neutral"
+        
+        # VIX-based overnight gap analysis
+        if vix_level > 25:
+            gap_risk = "high"
+            expected_gap_range = "> 1.5%"
+            gap_bias = "volatile"
+        elif vix_level > 20:
+            gap_risk = "elevated"
+            expected_gap_range = "0.8% - 1.5%"
+            gap_bias = us_direction if us_direction in ["bullish", "strong_bullish", "bearish", "strong_bearish"] else "neutral"
+        elif vix_level > 15:
+            gap_risk = "normal"
+            expected_gap_range = "0.3% - 0.8%"
+            gap_bias = "neutral"
+        else:
+            gap_risk = "low"
+            expected_gap_range = "< 0.3%"
+            gap_bias = "neutral"
+        
+        # Sector-specific insights for Indian markets
+        sector_insights = {}
+        
+        # Tech correlation (IT sector)
+        if abs(tech_momentum) > 0.5:
+            sector_insights["it_sector"] = "outperformance_expected" if tech_momentum > 0 else "underperformance_risk"
+        
+        # Banking correlation (based on overall market direction)
+        if us_direction in ["strong_bullish", "bullish"]:
+            sector_insights["banking_sector"] = "positive_sentiment"
+        elif us_direction in ["strong_bearish", "bearish"]:
+            sector_insights["banking_sector"] = "caution_advised"
+        
+        # Currency impact
+        euro_strength = eu_sentiment.get("euro_strength", "stable")
+        pound_strength = eu_sentiment.get("pound_strength", "stable")
+        
+        currency_impact = "neutral"
+        if euro_strength == "strengthening" or pound_strength == "strengthening":
+            currency_impact = "positive_for_exporters"  # Stronger EUR/GBP helps European exporters
+        elif euro_strength == "weakening" or pound_strength == "weakening":
+            currency_impact = "negative_for_exporters"
+        
+        return {
+            "global_risk_sentiment": global_risk_sentiment,
+            "india_correlation_signal": india_corr_signal,
+            "us_direction": us_direction,
+            "us_spx_change_pct": us_spx_change,
+            "us_nasdaq_change_pct": us_nasdaq_change,
+            "us_tech_momentum": tech_momentum,
+            "europe_direction": eu_direction,
+            "europe_avg_change_pct": eu_avg_change,
+            "vix_level": vix_level,
+            "overnight_gap_risk": gap_risk,
+            "expected_gap_range": expected_gap_range,
+            "gap_bias": gap_bias,
+            "sector_insights": sector_insights,
+            "currency_impact": currency_impact,
+        }
+
+    @staticmethod
     def _derive_features(snapshot: dict[str, Any], explicit: dict[str, float]) -> dict[str, float]:
         option_chain = snapshot.get("option_chain", {}) if isinstance(snapshot, dict) else {}
         quote = snapshot.get("quote", {}) if isinstance(snapshot, dict) else {}
