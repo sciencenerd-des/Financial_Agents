@@ -29,6 +29,10 @@ import httpx
 from pathlib import Path
 from functools import wraps
 
+# Load environment variables from .env file
+from dotenv import load_dotenv
+load_dotenv()
+
 # Import unified trade manager for data synchronization
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from unified_trade_manager import UnifiedTradeManager, Trade
@@ -236,29 +240,108 @@ class TradeExecutionLoop:
         }
     
     async def fetch_market_price(self, symbol: str) -> Optional[float]:
-        """Fetch current market price from Gateway or use fallback - with timeout"""
+        """Fetch live market price from Groww API with yfinance fallback"""
         check_deadline()
         
-        try:
-            resp = await asyncio.wait_for(
-                httpx_get_with_retry(f"{self.gateway_url}/v1/market/quote/{symbol}"),
-                timeout=HTTP_TIMEOUT
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                return data.get('last_price')
-        except Exception as e:
-            print(f"⚠️  Failed to fetch market price: {e}")
+        # Try Groww API first
+        groww_price = await self._fetch_groww_price(symbol)
+        if groww_price:
+            return groww_price
         
-        # Fallback: Use previous close with random variation (paper trading only)
-        # In production, this should fail fast instead of using mock prices
-        print(f"⚠️  Using mock price for {symbol} (paper trading mode)")
+        # Fallback to yfinance
+        yf_price = await self._fetch_yfinance_price(symbol)
+        if yf_price:
+            return yf_price
+        
+        # Final fallback: Use hardcoded mock prices (for development only)
+        print(f"⚠️  Using mock price for {symbol} (all sources failed)")
         mock_prices = {
             'NIFTY': 22450.0,
             'BANKNIFTY': 47800.0,
             'FINNIFTY': 12300.0
         }
         return mock_prices.get(symbol)
+    
+    async def _fetch_groww_price(self, symbol: str) -> Optional[float]:
+        """Fetch live price from Groww API"""
+        api_key = os.getenv('GROWW_API_KEY')
+        access_token = os.getenv('GROWW_ACCESS_TOKEN')
+        
+        if not api_key or not access_token:
+            print(f"   ℹ️  Groww API credentials not configured, skipping")
+            return None
+        
+        # Map symbol to Groww instrument format
+        # NIFTY -> NSE_INDEX|Nifty 50, BANKNIFTY -> NSE_INDEX|Nifty Bank, etc.
+        symbol_mapping = {
+            'NIFTY': 'NSE_INDEX|Nifty 50',
+            'BANKNIFTY': 'NSE_INDEX|Nifty Bank',
+            'FINNIFTY': 'NSE_INDEX|Nifty Financial Services',
+            'NIFTY50': 'NSE_INDEX|Nifty 50',
+            'BANKNIFTY': 'NSE_INDEX|Nifty Bank'
+        }
+        
+        instrument = symbol_mapping.get(symbol, symbol)
+        
+        try:
+            url = "https://api.groww.in/v1/api/stocks_data/v1/tr_live_prices/exchange/NSE/segment/CASH/latest"
+            headers = {
+                'Authorization': f'Bearer {access_token}',
+                'X-API-Key': api_key,
+                'Content-Type': 'application/json'
+            }
+            params = {
+                'symbol': instrument
+            }
+            
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+                resp = await client.get(url, headers=headers, params=params)
+                
+                if resp.status_code == 200:
+                    data = resp.json()
+                    last_price = data.get('close') or data.get('ltp') or data.get('last_price')
+                    if last_price:
+                        print(f"   📊 Groww API: {symbol} = ₹{float(last_price):,.2f}")
+                        return float(last_price)
+                elif resp.status_code == 401:
+                    print(f"   ⚠️  Groww API: Authentication failed (401)")
+                else:
+                    print(f"   ⚠️  Groww API: HTTP {resp.status_code}")
+                    
+        except httpx.TimeoutException:
+            print(f"   ⚠️  Groww API: Request timeout")
+        except Exception as e:
+            print(f"   ⚠️  Groww API: {e}")
+        
+        return None
+    
+    async def _fetch_yfinance_price(self, symbol: str) -> Optional[float]:
+        """Fetch live price from Yahoo Finance as fallback"""
+        try:
+            # Map to Yahoo Finance symbols
+            yf_mapping = {
+                'NIFTY': '^NSEI',
+                'BANKNIFTY': '^NSEBANK',
+                'FINNIFTY': 'NIFTY_FIN.NS'
+            }
+            yf_symbol = yf_mapping.get(symbol, symbol)
+            
+            import yfinance as yf
+            ticker = yf.Ticker(yf_symbol)
+            
+            # Get the most recent price
+            hist = ticker.history(period="1d", interval="1m")
+            if not hist.empty:
+                last_price = hist['Close'].iloc[-1]
+                print(f"   📊 yfinance: {symbol} = ₹{float(last_price):,.2f}")
+                return float(last_price)
+                
+        except ImportError:
+            print(f"   ℹ️  yfinance not installed, skipping fallback")
+        except Exception as e:
+            print(f"   ⚠️  yfinance: {e}")
+        
+        return None
     
     async def execute_paper_trade(self, trade_details: Dict) -> Dict:
         """Execute a paper trade and record it - with deadline check"""
