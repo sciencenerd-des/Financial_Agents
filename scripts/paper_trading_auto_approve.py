@@ -2,15 +2,28 @@
 """
 Paper Trading Auto-Approval Engine
 Automatically approves high-confidence trades for paper trading
+
+FIXED: Timeout issues - added proper timeout handling, retry logic, circuit breaker
 """
 
 import asyncio
 import json
 import sys
 import os
+import time
 from datetime import datetime
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Tuple
 import httpx
+
+# =============================================================================
+# TIMEOUT CONFIGURATION
+# =============================================================================
+TIMEOUT_CONNECT = 10.0  # seconds to establish connection
+TIMEOUT_READ = 30.0     # seconds to read response
+MAX_RETRIES = 3         # maximum retry attempts
+RETRY_BACKOFF_BASE = 1.0  # base seconds for exponential backoff
+CIRCUIT_BREAKER_THRESHOLD = 3  # failures before circuit opens
+MAX_TOTAL_RUNTIME = 55.0  # hard limit to stay under 60s cron timeout
 
 # Auto-approval rules - RISK REWARD UPDATED TO 1.85
 AUTO_APPROVAL_RULES = {
@@ -40,20 +53,169 @@ if not TELEGRAM_CHAT_ID:
     print("⚠️  Warning: TELEGRAM_CHAT_ID not set, using default")
     TELEGRAM_CHAT_ID = "1824313419"  # Fallback for development
 
+
+class CircuitBreaker:
+    """Simple circuit breaker to prevent hammering a failing service"""
+    def __init__(self, threshold: int = CIRCUIT_BREAKER_THRESHOLD):
+        self.failures = 0
+        self.threshold = threshold
+        self.is_open = False
+    
+    def record_success(self):
+        self.failures = 0
+        self.is_open = False
+    
+    def record_failure(self) -> bool:
+        """Returns True if circuit is now open"""
+        self.failures += 1
+        if self.failures >= self.threshold:
+            self.is_open = True
+        return self.is_open
+    
+    def can_execute(self) -> bool:
+        return not self.is_open
+
+
 class PaperTradingEngine:
     def __init__(self, gateway_url: str = "http://localhost:8000"):
         self.gateway_url = gateway_url
         self.approved_trades = []
+        self.circuit_breaker = CircuitBreaker()
+        self.start_time = None
         
-    async def get_pending_workflows(self) -> list:
-        """Fetch workflows awaiting approval"""
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.get(f"{self.gateway_url}/v1/workflows?status=awaiting_approval")
-            resp.raise_for_status()
-            data = resp.json()
-            return data.get('workflows', [])
+    def _log(self, message: str):
+        """Log with timestamp for debugging"""
+        elapsed = f"[{time.time() - self.start_time:.2f}s]" if self.start_time else "[0.00s]"
+        print(f"{elapsed} {message}")
     
-    def evaluate_trade(self, workflow: Dict) -> tuple[bool, str]:
+    def _check_runtime(self) -> bool:
+        """Check if we're approaching the timeout limit"""
+        if self.start_time and (time.time() - self.start_time) > MAX_TOTAL_RUNTIME:
+            self._log("⚠️  Approaching timeout limit, exiting early")
+            return False
+        return True
+    
+    async def _http_get_with_retry(self, url: str) -> Tuple[bool, Any]:
+        """
+        Perform HTTP GET with retry logic and timeout handling
+        Returns: (success, data_or_error)
+        """
+        timeout = httpx.Timeout(TIMEOUT_READ, connect=TIMEOUT_CONNECT)
+        
+        for attempt in range(MAX_RETRIES):
+            if not self.circuit_breaker.can_execute():
+                return False, "Circuit breaker is OPEN - skipping due to repeated failures"
+            
+            if not self._check_runtime():
+                return False, "Runtime limit exceeded"
+            
+            try:
+                self._log(f"  HTTP GET {url} (attempt {attempt + 1}/{MAX_RETRIES})")
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    resp = await client.get(url)
+                    resp.raise_for_status()
+                    self.circuit_breaker.record_success()
+                    return True, resp.json()
+                    
+            except httpx.TimeoutException as e:
+                self._log(f"  ⏱️  Timeout on attempt {attempt + 1}: {e}")
+                if self.circuit_breaker.record_failure():
+                    return False, f"Circuit breaker opened after {MAX_RETRIES} timeouts"
+                    
+            except httpx.ConnectError as e:
+                self._log(f"  🔌 Connection error on attempt {attempt + 1}: {e}")
+                if self.circuit_breaker.record_failure():
+                    return False, f"Circuit breaker opened after {MAX_RETRIES} connection failures"
+                    
+            except httpx.HTTPStatusError as e:
+                self._log(f"  ❌ HTTP error {e.response.status_code} on attempt {attempt + 1}")
+                if e.response.status_code >= 500:  # Server errors are retryable
+                    if self.circuit_breaker.record_failure():
+                        return False, f"Circuit breaker opened after server errors"
+                else:
+                    return False, f"HTTP {e.response.status_code}: {e.response.text}"
+                    
+            except Exception as e:
+                self._log(f"  💥 Unexpected error on attempt {attempt + 1}: {type(e).__name__}: {e}")
+                if self.circuit_breaker.record_failure():
+                    return False, f"Circuit breaker opened after errors"
+            
+            # Exponential backoff before retry
+            if attempt < MAX_RETRIES - 1:
+                wait_time = RETRY_BACKOFF_BASE * (2 ** attempt)
+                self._log(f"  ⏳ Waiting {wait_time}s before retry...")
+                await asyncio.sleep(wait_time)
+        
+        return False, f"Failed after {MAX_RETRIES} attempts"
+    
+    async def _http_post_with_retry(self, url: str, json_data: dict) -> Tuple[bool, Any]:
+        """
+        Perform HTTP POST with retry logic and timeout handling
+        Returns: (success, data_or_error)
+        """
+        timeout = httpx.Timeout(TIMEOUT_READ, connect=TIMEOUT_CONNECT)
+        
+        for attempt in range(MAX_RETRIES):
+            if not self.circuit_breaker.can_execute():
+                return False, "Circuit breaker is OPEN - skipping due to repeated failures"
+            
+            if not self._check_runtime():
+                return False, "Runtime limit exceeded"
+            
+            try:
+                self._log(f"  HTTP POST {url} (attempt {attempt + 1}/{MAX_RETRIES})")
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    resp = await client.post(url, json=json_data)
+                    resp.raise_for_status()
+                    self.circuit_breaker.record_success()
+                    return True, resp.json() if resp.content else {"status": "ok"}
+                    
+            except httpx.TimeoutException as e:
+                self._log(f"  ⏱️  Timeout on attempt {attempt + 1}: {e}")
+                if self.circuit_breaker.record_failure():
+                    return False, f"Circuit breaker opened after {MAX_RETRIES} timeouts"
+                    
+            except httpx.ConnectError as e:
+                self._log(f"  🔌 Connection error on attempt {attempt + 1}: {e}")
+                if self.circuit_breaker.record_failure():
+                    return False, f"Circuit breaker opened after {MAX_RETRIES} connection failures"
+                    
+            except httpx.HTTPStatusError as e:
+                self._log(f"  ❌ HTTP error {e.response.status_code} on attempt {attempt + 1}")
+                if e.response.status_code >= 500:  # Server errors are retryable
+                    if self.circuit_breaker.record_failure():
+                        return False, f"Circuit breaker opened after server errors"
+                else:
+                    return False, f"HTTP {e.response.status_code}: {e.response.text}"
+                    
+            except Exception as e:
+                self._log(f"  💥 Unexpected error on attempt {attempt + 1}: {type(e).__name__}: {e}")
+                if self.circuit_breaker.record_failure():
+                    return False, f"Circuit breaker opened after errors"
+            
+            # Exponential backoff before retry
+            if attempt < MAX_RETRIES - 1:
+                wait_time = RETRY_BACKOFF_BASE * (2 ** attempt)
+                self._log(f"  ⏳ Waiting {wait_time}s before retry...")
+                await asyncio.sleep(wait_time)
+        
+        return False, f"Failed after {MAX_RETRIES} attempts"
+    
+    async def get_pending_workflows(self) -> Tuple[bool, list, str]:
+        """
+        Fetch workflows awaiting approval
+        Returns: (success, workflows, message)
+        """
+        url = f"{self.gateway_url}/v1/workflows?status=awaiting_approval"
+        success, data = await self._http_get_with_retry(url)
+        
+        if not success:
+            return False, [], str(data)
+        
+        workflows = data.get('workflows', []) if isinstance(data, dict) else []
+        return True, workflows, f"Retrieved {len(workflows)} workflows"
+    
+    def evaluate_trade(self, workflow: Dict) -> Tuple[bool, str]:
         """
         Evaluate if trade should be auto-approved
         Returns: (should_approve, reason)
@@ -100,51 +262,76 @@ class PaperTradingEngine:
         
         return True, " | ".join(checks)
     
-    async def approve_workflow(self, workflow_id: str) -> bool:
+    async def approve_workflow(self, workflow_id: str) -> Tuple[bool, str]:
         """Approve a workflow for paper trading"""
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                f"{self.gateway_url}/v1/workflows/{workflow_id}/approve",
-                json={
-                    'approved_by': 'auto_approval_engine',
-                    'reason': 'Auto-approved: Meets all criteria (confidence >= 85%, R:R >= 1.85)',
-                    'mode': 'paper'
-                }
-            )
-            return resp.status_code == 200
+        url = f"{self.gateway_url}/v1/workflows/{workflow_id}/approve"
+        json_data = {
+            'approved_by': 'auto_approval_engine',
+            'reason': 'Auto-approved: Meets all criteria (confidence >= 85%, R:R >= 1.85)',
+            'mode': 'paper'
+        }
+        
+        success, result = await self._http_post_with_retry(url, json_data)
+        
+        if success:
+            return True, "Approved successfully"
+        else:
+            return False, str(result)
     
-    async def run(self, dry_run: bool = False):
+    async def run(self, dry_run: bool = False) -> Optional[Dict[str, Any]]:
         """Main execution loop"""
+        self.start_time = time.time()
+        
         print("📊 Paper Trading Auto-Approval Engine")
         print("=" * 60)
-        print(f"Time: {datetime.now().isoformat()}")
-        print(f"Mode: {'DRY RUN' if dry_run else 'LIVE'}")
-        print(f"Min Confidence: {AUTO_APPROVAL_RULES['min_confidence']:.0%}")
-        print(f"Min Risk:Reward: {AUTO_APPROVAL_RULES['min_risk_reward']}")
-        print()
+        self._log(f"Time: {datetime.now().isoformat()}")
+        self._log(f"Mode: {'DRY RUN' if dry_run else 'LIVE'}")
+        self._log(f"Gateway: {self.gateway_url}")
+        self._log(f"Min Confidence: {AUTO_APPROVAL_RULES['min_confidence']:.0%}")
+        self._log(f"Min Risk:Reward: {AUTO_APPROVAL_RULES['min_risk_reward']}")
+        self._log("")
         
         # Get pending workflows
-        print("🔍 Fetching pending workflows...")
-        try:
-            workflows = await asyncio.wait_for(
-                self.get_pending_workflows(),
-                timeout=45.0
-            )
-        except asyncio.TimeoutError:
-            print("❌ Timeout fetching workflows")
-            return
+        self._log("🔍 Fetching pending workflows...")
+        success, workflows, message = await self.get_pending_workflows()
         
+        if not success:
+            self._log(f"❌ Failed to fetch workflows: {message}")
+            return {
+                'total': 0,
+                'approved': 0,
+                'rejected': 0,
+                'approved_ids': [],
+                'error': message,
+                'runtime_seconds': round(time.time() - self.start_time, 2)
+            }
+        
+        self._log(f"✅ {message}")
+        
+        # Early exit if no workflows
         if not workflows:
-            print("   No pending workflows found.")
-            return
+            runtime = time.time() - self.start_time
+            self._log(f"⚡ No pending workflows - exiting early ({runtime:.2f}s)")
+            return {
+                'total': 0,
+                'approved': 0,
+                'rejected': 0,
+                'approved_ids': [],
+                'runtime_seconds': round(runtime, 2)
+            }
         
-        print(f"   Found {len(workflows)} pending workflow(s)")
-        print()
+        self._log(f"📋 Processing {len(workflows)} workflow(s)")
+        self._log("")
         
         approved_count = 0
         rejected_count = 0
         
-        for workflow in workflows:
+        for i, workflow in enumerate(workflows, 1):
+            # Check runtime limit
+            if not self._check_runtime():
+                self._log("⏱️  Runtime limit reached, stopping processing")
+                break
+            
             workflow_id = workflow.get('workflow_id', 'unknown')
             payload = workflow.get('payload', {})
             trade_plan = payload.get('trade_plan', {})
@@ -152,42 +339,46 @@ class PaperTradingEngine:
             symbol = trade_plan.get('symbol', 'UNKNOWN')
             strategy = trade_plan.get('strategy', 'unknown')
             
-            print(f"📋 {workflow_id[:8]}... {symbol} ({strategy})")
+            self._log(f"[{i}/{len(workflows)}] {workflow_id[:8]}... {symbol} ({strategy})")
             
             # Evaluate
             should_approve, reason = self.evaluate_trade(workflow)
-            print(f"   {reason}")
+            self._log(f"   {reason}")
             
             if should_approve:
                 if dry_run:
-                    print(f"   📝 DRY RUN: Would approve")
+                    self._log(f"   📝 DRY RUN: Would approve")
                     approved_count += 1
                 else:
-                    success = await self.approve_workflow(workflow_id)
+                    success, msg = await self.approve_workflow(workflow_id)
                     if success:
-                        print(f"   ✅ Approved for paper trading")
+                        self._log(f"   ✅ Approved for paper trading")
                         approved_count += 1
                         self.approved_trades.append(workflow_id)
                     else:
-                        print(f"   ❌ Failed to approve")
+                        self._log(f"   ❌ Failed to approve: {msg}")
             else:
                 rejected_count += 1
-                print(f"   ⏭️  Rejected (requires manual review)")
+                self._log(f"   ⏭️  Rejected (requires manual review)")
             
-            print()
+            self._log("")
         
         # Summary
-        print("=" * 60)
-        print(f"📈 Summary: {approved_count} approved, {rejected_count} rejected")
-        print(f"   Total evaluated: {len(workflows)}")
-        print()
+        runtime = time.time() - self.start_time
+        self._log("=" * 60)
+        self._log(f"📈 Summary: {approved_count} approved, {rejected_count} rejected")
+        self._log(f"   Total evaluated: {len(workflows)}")
+        self._log(f"   Runtime: {runtime:.2f}s")
+        self._log("")
         
         return {
             'total': len(workflows),
             'approved': approved_count,
             'rejected': rejected_count,
-            'approved_ids': self.approved_trades
+            'approved_ids': self.approved_trades,
+            'runtime_seconds': round(runtime, 2)
         }
+
 
 def main():
     import argparse
@@ -203,11 +394,16 @@ def main():
         result = asyncio.run(engine.run(dry_run=args.dry_run))
         if result:
             print(json.dumps(result, indent=2))
+            # Exit with error code if there was an error
+            if result.get('error'):
+                sys.exit(1)
     except Exception as e:
-        print(f"❌ Error: {e}", file=sys.stderr)
+        elapsed = time.time() - (engine.start_time or time.time())
+        print(f"❌ Fatal error after {elapsed:.2f}s: {e}", file=sys.stderr)
         import traceback
         traceback.print_exc()
         sys.exit(1)
+
 
 if __name__ == "__main__":
     main()
