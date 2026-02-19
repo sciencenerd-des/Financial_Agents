@@ -37,6 +37,13 @@ load_dotenv()
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from unified_trade_manager import UnifiedTradeManager, Trade
 
+# Configuration - SECURE: Load from environment (define BEFORE validate_environment)
+GATEWAY_URL = os.getenv('GATEWAY_URL', 'http://localhost:8000')
+DB_PATH = os.getenv('TRADE_DB_PATH', 'data/trading.db')
+STATE_FILE = os.getenv('TRADE_STATE_FILE', 'data/paper_trading_state.json')
+TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
+TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
+
 
 def validate_environment():
     """
@@ -63,13 +70,6 @@ def validate_environment():
 
 # Run validation on module load
 validate_environment()
-
-# Configuration - SECURE: Load from environment
-GATEWAY_URL = os.getenv('GATEWAY_URL', 'http://localhost:8000')
-DB_PATH = os.getenv('TRADE_DB_PATH', 'data/trading.db')
-STATE_FILE = os.getenv('TRADE_STATE_FILE', 'data/paper_trading_state.json')
-TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
-TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
 
 # Rate limiting
 MIN_EXECUTION_INTERVAL = timedelta(seconds=5)  # Max 1 trade per 5 seconds

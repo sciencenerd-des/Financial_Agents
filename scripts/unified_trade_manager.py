@@ -492,6 +492,106 @@ class UnifiedTradeManager:
         }
 
 
+    # ==================== LIVE P&L (yfinance fallback) ====================
+    
+    def get_live_pnl(self, trade_id: str) -> float:
+        """
+        Calculate unrealized P&L using current market price.
+        Uses yfinance as fallback since Groww API requires async.
+        
+        Args:
+            trade_id: ID of the trade
+            
+        Returns:
+            Unrealized P&L (0.0 if trade not found or error)
+        """
+        try:
+            # Find the trade
+            trade = None
+            for t in self.get_open_trades():
+                if t.id == trade_id:
+                    trade = t
+                    break
+            
+            if not trade:
+                logger.warning(f"Trade {trade_id} not found or not open")
+                return 0.0
+            
+            # Try to get current price using yfinance
+            try:
+                import yfinance as yf
+                
+                # Map symbol to yfinance format
+                symbol_map = {
+                    'NIFTY': '^NSEI',
+                    'BANKNIFTY': '^NSEBANK',
+                    'FINNIFTY': 'NIFTY_FIN_SERVICE.NS'
+                }
+                yf_symbol = symbol_map.get(trade.symbol.upper(), trade.symbol)
+                
+                ticker = yf.Ticker(yf_symbol)
+                data = ticker.history(period='1d', interval='1m')
+                
+                if not data.empty:
+                    current_price = float(data['Close'].iloc[-1])
+                else:
+                    logger.warning(f"No price data for {trade.symbol}")
+                    return 0.0
+                
+                # Calculate P&L (assuming BUY for now, can extend for SELL)
+                pnl = (current_price - trade.entry_price) * trade.quantity
+                return pnl
+                
+            except ImportError:
+                logger.warning("yfinance not installed, cannot calculate live P&L")
+                return 0.0
+            except Exception as e:
+                logger.warning(f"Error fetching price for {trade.symbol}: {e}")
+                return 0.0
+                
+        except Exception as e:
+            logger.error(f"Error calculating live P&L for {trade_id}: {e}")
+            return 0.0
+    
+    def get_all_live_pnl(self) -> Dict[str, float]:
+        """
+        Calculate unrealized P&L for all open trades.
+        
+        Returns:
+            Dict mapping trade_id to unrealized P&L
+        """
+        result = {}
+        open_trades = self.get_open_trades()
+        
+        for trade in open_trades:
+            result[trade.id] = self.get_live_pnl(trade.id)
+        
+        return result
+    
+    def get_portfolio_live_pnl(self) -> Dict[str, Any]:
+        """
+        Get complete portfolio P&L summary including live unrealized P&L.
+        
+        Returns:
+            Dict with total_realized, total_unrealized, total_pnl, etc.
+        """
+        stats = self.get_stats()
+        unrealized = self.get_all_live_pnl()
+        
+        total_unrealized = sum(unrealized.values())
+        
+        return {
+            'total_realized': stats['realized_pnl'],
+            'total_unrealized': total_unrealized,
+            'total_pnl': stats['realized_pnl'] + total_unrealized,
+            'open_positions_count': len(unrealized),
+            'open_positions_pnl': unrealized,
+            'win_rate': stats['win_rate'],
+            'winning_trades': stats['winning_trades'],
+            'losing_trades': stats['losing_trades']
+        }
+
+
 # ==================== CLI INTERFACE ====================
 
 if __name__ == '__main__':
