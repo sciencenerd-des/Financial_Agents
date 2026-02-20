@@ -5,12 +5,15 @@ Direct End-to-End Test - Creates workflows in target states for testing
 
 import asyncio
 import json
+import os
 import httpx
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 
-GATEWAY_URL = "http://localhost:8000"
+GATEWAY_URL = os.getenv("GATEWAY_URL", "http://localhost:8000")
+API_KEY = os.getenv("API_KEY", "fa-secure-api-key-change-in-production")
+HEADERS = {"X-API-Key": API_KEY}
 
 async def create_approved_workflow() -> str:
     """Create a workflow directly in APPROVED state for testing"""
@@ -19,6 +22,7 @@ async def create_approved_workflow() -> str:
         # Step 1: Create workflow
         resp = await client.post(
             f"{GATEWAY_URL}/v1/workflows/start",
+            headers=HEADERS,
             json={
                 "correlation_id": f"e2e-test-{datetime.now().strftime('%H%M%S')}",
                 "payload": {
@@ -71,6 +75,7 @@ async def create_approved_workflow() -> str:
         print(f"2️⃣  Calling orchestrator...")
         resp = await client.post(
             f"{GATEWAY_URL}/v1/agents/orchestrator/decide",
+            headers=HEADERS,
             json={
                 "workflow_id": workflow_id,
                 "correlation_id": workflow['correlation_id'],
@@ -125,6 +130,7 @@ async def create_approved_workflow() -> str:
         token = result.get('approval_token')
         resp = await client.post(
             f"{GATEWAY_URL}/v1/workflows/{workflow_id}/approve",
+            headers=HEADERS,
             json={
                 "approve": True,
                 "approval_token": token,
@@ -140,66 +146,11 @@ async def create_approved_workflow() -> str:
             return None
 
 async def execute_trade(workflow_id: str) -> bool:
-    """Execute paper trade for approved workflow"""
-    print(f"4️⃣  Executing paper trade...")
-    
-    async with httpx.AsyncClient() as client:
-        # Get workflow details
-        resp = await client.get(f"{GATEWAY_URL}/v1/workflows/{workflow_id}")
-        workflow = resp.json()
-        
-        payload = workflow.get('payload', {})
-        trade_plan = payload.get('trade_plan', {})
-        
-        # Record in database
-        db_path = Path("data/trading.db")
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        
-        with sqlite3.connect(db_path) as conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS trades (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    order_id TEXT UNIQUE NOT NULL,
-                    symbol TEXT NOT NULL,
-                    strategy TEXT NOT NULL,
-                    entry_price REAL NOT NULL,
-                    exit_price REAL,
-                    quantity INTEGER NOT NULL,
-                    entry_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    exit_time TIMESTAMP,
-                    pnl REAL,
-                    status TEXT DEFAULT 'OPEN',
-                    confidence REAL,
-                    max_loss REAL,
-                    expected_return REAL
-                )
-            """)
-            
-            # Simulate entry price
-            entry_price = 22450.0
-            quantity = 50
-            
-            conn.execute("""
-                INSERT INTO trades 
-                (order_id, symbol, strategy, entry_price, quantity, 
-                 status, confidence, max_loss, expected_return)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                workflow_id,
-                trade_plan.get('symbol', 'UNKNOWN'),
-                trade_plan.get('strategy', 'unknown'),
-                entry_price,
-                quantity,
-                'OPEN',
-                trade_plan.get('confidence', 0),
-                trade_plan.get('max_loss', 0),
-                trade_plan.get('expected_return', 0)
-            ))
-            
-            conn.commit()
-        
-        print(f"   ✓ Trade recorded: {trade_plan.get('symbol')} @ ₹{entry_price}")
-        return True
+    """Do not insert trades directly; let execute_approved_trades.py handle execution."""
+    print(f"4️⃣  Trade execution handoff...")
+    print("   ✓ Workflow approved and ready for execute_approved_trades.py")
+    print("   ✓ Skipped direct DB insert to avoid duplicate/open-position artifacts")
+    return True
 
 async def verify_results():
     """Verify the trade was recorded"""
@@ -214,13 +165,20 @@ async def verify_results():
         cursor = conn.execute("SELECT COUNT(*) FROM trades")
         count = cursor.fetchone()[0]
         
-        cursor = conn.execute("SELECT * FROM trades ORDER BY entry_time DESC LIMIT 1")
+        cursor = conn.execute(
+            """
+            SELECT order_id, symbol, strategy, entry_price
+            FROM trades
+            ORDER BY entry_time DESC
+            LIMIT 1
+            """
+        )
         row = cursor.fetchone()
-        
+
         print(f"   ✓ Total trades in DB: {count}")
         if row:
-            print(f"   Latest trade: {row[1][:8]}... ({row[2]})")
-            entry_price = row[3]
+            order_id, symbol, strategy, entry_price = row
+            print(f"   Latest trade: {order_id[:8]}... ({symbol}/{strategy})")
             if isinstance(entry_price, (int, float)):
                 print(f"   Entry: ₹{entry_price:,.2f}")
             else:
@@ -252,9 +210,9 @@ async def main():
         print("  ✓ Workflow created")
         print("  ✓ Orchestrator decision: AWAITING_APPROVAL")
         print("  ✓ Manual approval: APPROVED")
-        print("  ✓ Trade executed and recorded")
+        print("  ✓ Trade handoff ready (no direct DB write)")
         print()
-        print("Next: Run trade execution loop to pick up this trade:")
+        print("Next: Run trade execution loop to execute this approved workflow:")
         print("  python3 scripts/execute_approved_trades.py")
     else:
         print("\n❌ Trade execution failed")

@@ -72,8 +72,8 @@ def validate_days(days: int, max_days: int = 365) -> int:
 
 @dataclass
 class TradeRecord:
-    id: int
-    order_id: str
+    id: str
+    order_id: Optional[str]
     symbol: str
     strategy: str
     entry_price: float
@@ -83,7 +83,11 @@ class TradeRecord:
     exit_time: Optional[datetime]
     pnl: Optional[float]
     status: str  # 'OPEN', 'CLOSED', 'CANCELLED'
-    tags: str  # JSON string
+    tags: str = '{}'
+    confidence: Optional[float] = None
+    max_loss: Optional[float] = None
+    expected_return: Optional[float] = None
+    margin: Optional[float] = None
 
 
 # ============== DATABASE CONNECTION HELPERS ==============
@@ -235,7 +239,7 @@ class PnLTracker:
                     AVG(pnl) as avg_pnl
                 FROM trades
                 WHERE status = 'CLOSED'
-                AND exit_time >= date('now', '-? days')
+                AND exit_time >= datetime('now', 'localtime', '-' || ? || ' days')
             """, (days,))
             
             row = cursor.fetchone()
@@ -253,7 +257,7 @@ class PnLTracker:
                     SUM(pnl) as pnl
                 FROM trades
                 WHERE status = 'CLOSED'
-                AND exit_time >= date('now', '-? days')
+                AND exit_time >= datetime('now', 'localtime', '-' || ? || ' days')
                 GROUP BY date(exit_time)
                 ORDER BY date DESC
             """, (days,))

@@ -105,12 +105,12 @@ class UnifiedTradeManager:
         self._ensure_db_exists()
     
     def _ensure_db_exists(self):
-        """Ensure database and tables exist with timeout protection"""
+        """Ensure database and tables exist with timeout protection."""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        
+
         with get_db_connection(self.db_path) as conn:
             cursor = conn.cursor()
-            
+
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS trades (
                     id TEXT PRIMARY KEY,
@@ -130,7 +130,31 @@ class UnifiedTradeManager:
                     margin REAL
                 )
             ''')
-            
+
+            # Data hygiene for legacy rows created by older test scripts:
+            # 1) Remove orphan OPEN rows with null id that duplicate an existing trade via order_id
+            cursor.execute('''
+                DELETE FROM trades
+                WHERE id IS NULL
+                  AND order_id IS NOT NULL
+                  AND EXISTS (
+                      SELECT 1 FROM trades t2
+                      WHERE t2.id = trades.order_id
+                  )
+            ''')
+
+            # 2) Backfill missing id from order_id when safe
+            cursor.execute('''
+                UPDATE trades
+                SET id = order_id
+                WHERE id IS NULL
+                  AND order_id IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM trades t2
+                      WHERE t2.id = trades.order_id
+                  )
+            ''')
+
             conn.commit()
     
     # ==================== ADD TRADE ====================
@@ -154,10 +178,12 @@ class UnifiedTradeManager:
         """Add trade to SQLite database with validation"""
         # Validate inputs
         symbol = validate_symbol(trade.symbol)
-        
+        if not trade.id:
+            raise ValueError("Trade id is required")
+
         with get_db_connection(self.db_path) as conn:
             cursor = conn.cursor()
-            
+
             cursor.execute('''
                 INSERT INTO trades 
                 (id, order_id, symbol, strategy, entry_price, quantity, entry_time, 
@@ -177,7 +203,7 @@ class UnifiedTradeManager:
                 trade.expected_return,
                 trade.margin
             ))
-            
+
             conn.commit()
     
     def _add_to_json(self, trade: Trade):
@@ -237,8 +263,8 @@ class UnifiedTradeManager:
                     exit_price = ?, 
                     exit_time = ?, 
                     pnl = ?
-                WHERE id = ? AND status = 'OPEN'
-            ''', (exit_price, exit_time.isoformat() if exit_time else None, pnl, trade_id))
+                WHERE (id = ? OR order_id = ?) AND status = 'OPEN'
+            ''', (exit_price, exit_time.isoformat() if exit_time else None, pnl, trade_id, trade_id))
             
             conn.commit()
     
