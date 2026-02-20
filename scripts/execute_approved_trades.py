@@ -23,7 +23,7 @@ import json
 import sys
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
 import httpx
 from pathlib import Path
@@ -43,33 +43,23 @@ DB_PATH = os.getenv('TRADE_DB_PATH', 'data/trading.db')
 STATE_FILE = os.getenv('TRADE_STATE_FILE', 'data/paper_trading_state.json')
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
+API_KEY = os.getenv('API_KEY', 'fa-secure-api-key-change-in-production')
 
 
-def validate_environment():
+def validate_environment_soft():
     """
-    Validate required environment variables on startup.
-    Fail fast with clear error message if required vars are missing.
-    Log warning for default values being used.
+    Soft environment validation for cron reliability.
+    Do NOT fail at import-time for optional integrations (Telegram, custom gateway URL).
     """
-    required = ['TELEGRAM_BOT_TOKEN']
-    
-    missing = [var for var in required if not os.getenv(var)]
-    if missing:
-        raise RuntimeError(f"Missing required environment variables: {missing}")
-    
-    # Log warnings for default values
-    optional_defaults = {
-        'GATEWAY_URL': os.getenv('GATEWAY_URL', 'http://localhost:8000'),
-        'REDIS_URL': os.getenv('REDIS_URL', 'redis://localhost:6379/0'),
-        'TELEGRAM_CHAT_ID': os.getenv('TELEGRAM_CHAT_ID', '1824313419')
-    }
-    for var, default_val in optional_defaults.items():
-        if not os.getenv(var):
-            print(f"⚠️  Warning: {var} not set, using default: {default_val}")
+    if not os.getenv('GATEWAY_URL'):
+        print(f"ℹ️  GATEWAY_URL not set; using default: {GATEWAY_URL}")
+
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("ℹ️  Telegram not fully configured; execution will continue without notifications")
 
 
-# Run validation on module load
-validate_environment()
+# Soft validation only (non-fatal)
+validate_environment_soft()
 
 # Rate limiting
 MIN_EXECUTION_INTERVAL = timedelta(seconds=5)  # Max 1 trade per 5 seconds
@@ -95,11 +85,12 @@ def check_deadline():
 async def httpx_get_with_retry(url: str, max_retries: int = 2) -> httpx.Response:
     """Make HTTP GET with 10s timeout and retry logic"""
     global _gateway_failures
+    headers = {"X-API-Key": API_KEY}
     
     for attempt in range(max_retries + 1):
         try:
             async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-                resp = await client.get(url)
+                resp = await client.get(url, headers=headers)
                 # Reset failure counter on success
                 if _gateway_failures > 0:
                     _gateway_failures = 0
@@ -124,11 +115,12 @@ async def httpx_get_with_retry(url: str, max_retries: int = 2) -> httpx.Response
 async def httpx_post_with_retry(url: str, json_data: Dict, max_retries: int = 1) -> httpx.Response:
     """Make HTTP POST with 10s timeout and retry logic"""
     global _gateway_failures
+    headers = {"X-API-Key": API_KEY}
     
     for attempt in range(max_retries + 1):
         try:
             async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-                resp = await client.post(url, json=json_data)
+                resp = await client.post(url, json=json_data, headers=headers)
                 return resp
         except (httpx.TimeoutException, httpx.ConnectError) as e:
             if attempt < max_retries:
@@ -174,8 +166,21 @@ class TradeExecutionLoop:
             )
             resp.raise_for_status()
             data = resp.json()
-            workflows = data.get('workflows', [])
-            return workflows
+            all_workflows = data.get('workflows', [])
+            
+            # Filter to only recent workflows (last 24 hours) to avoid stale workflows
+            cutoff_time = datetime.now(timezone.utc) - timedelta(hours=24)
+            recent_workflows = [
+                w for w in all_workflows 
+                if datetime.fromisoformat(w.get('created_at', '2000-01-01').replace('Z', '+00:00')) > cutoff_time
+            ]
+            
+            # Log if we're filtering out old workflows
+            stale_count = len(all_workflows) - len(recent_workflows)
+            if stale_count > 0:
+                print(f"   ⚠️  Filtered out {stale_count} stale workflow(s) (>24h old)")
+            
+            return recent_workflows
         except asyncio.TimeoutError:
             raise ConnectionError(f"Timeout fetching workflows after {HTTP_TIMEOUT}s")
     
@@ -253,14 +258,12 @@ class TradeExecutionLoop:
         if yf_price:
             return yf_price
         
-        # Final fallback: Use hardcoded mock prices (for development only)
-        print(f"⚠️  Using mock price for {symbol} (all sources failed)")
-        mock_prices = {
-            'NIFTY': 22450.0,
-            'BANKNIFTY': 47800.0,
-            'FINNIFTY': 12300.0
-        }
-        return mock_prices.get(symbol)
+        # All price sources exhausted — hard-fail rather than trade on stale/fictitious data
+        raise RuntimeError(
+            f"All price sources unavailable for {symbol} — cannot execute trade safely. "
+            "Check Groww API credentials (GROWW_API_KEY, GROWW_ACCESS_TOKEN) "
+            "and yfinance connectivity before retrying."
+        )
     
     async def _fetch_groww_price(self, symbol: str) -> Optional[float]:
         """Fetch live price from Groww API"""
@@ -599,9 +602,7 @@ def main():
     
     args = parser.parse_args()
     
-    # Validate environment
-    if not TELEGRAM_CHAT_ID:
-        print("⚠️  Warning: TELEGRAM_CHAT_ID not set")
+    # Telegram is optional for cron reliability; notifications are best-effort
     
     loop = TradeExecutionLoop()
     loop.gateway_url = args.gateway

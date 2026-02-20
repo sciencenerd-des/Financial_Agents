@@ -13,12 +13,19 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 from dataclasses import asdict
 
+import httpx
 import pandas as pd
 import yfinance as yf
 from dotenv import load_dotenv
 
-# Add parent directory to path for imports
+# Timezone-aware datetime helper - MUST be after pandas import
+def now_ist() -> datetime:
+    """Get current time in IST (timezone-aware)"""
+    return pd.Timestamp.now(tz='Asia/Kolkata').to_pydatetime()
+
+# Add parent and shared directories to path for imports
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'shared'))
 
 from candlestick_patterns import CandlestickPatternDetector, PatternSignal
 from entry_exit_locator import EntryExitLocator, EntryPlan
@@ -26,9 +33,9 @@ from entry_exit_locator import EntryExitLocator, EntryPlan
 # Load environment variables
 load_dotenv()
 
-# Telegram config
+# Telegram config (support both legacy TELEGRAM_USER_ID and TELEGRAM_CHAT_ID)
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_USER_ID = os.getenv("TELEGRAM_USER_ID")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_USER_ID")
 
 # Symbols to scan - now using global market symbols
 from market_symbols import get_premarket_research_symbols, get_trading_symbols, MarketRegion
@@ -164,9 +171,14 @@ class PatternScreener:
                 # Check for duplicate alerts (same pattern within 15 min)
                 alert_key = f"{symbol_name}_{signal.pattern.value}"
                 if alert_key in self.signals_sent:
-                    time_since = (datetime.now() - self.signals_sent[alert_key]).total_seconds() / 60
-                    if time_since < 15 and not final_scan:
-                        continue
+                    try:
+                        time_since = (now_ist() - self.signals_sent[alert_key]).total_seconds() / 60
+                        if time_since < 15 and not final_scan:
+                            continue
+                    except Exception as e:
+                        print(f"    ⚠️ Time comparison error: {e}, resetting signal timestamp")
+                        # Reset the timestamp if there's an error
+                        del self.signals_sent[alert_key]
                 
                 # Calculate entry plan
                 entry = self.locator.calculate_entry(
@@ -185,12 +197,14 @@ class PatternScreener:
                     
                     # Send Telegram alert
                     await self._send_alert(symbol_name, signal, entry, final_scan)
-                    self.signals_sent[alert_key] = datetime.now()
+                    self.signals_sent[alert_key] = now_ist()
             
             return alerts
             
         except Exception as e:
+            import traceback
             print(f"  ⚠️ Error scanning {symbol_name}: {e}")
+            traceback.print_exc()
             return []
     
     async def _fetch_data(self, symbol_code: str) -> Optional[pd.DataFrame]:
@@ -224,12 +238,10 @@ class PatternScreener:
                          entry: EntryPlan, final_scan: bool = False):
         """Send Telegram alert for pattern signal"""
         try:
-            if not TELEGRAM_BOT_TOKEN or not TELEGRAM_USER_ID:
-                print(f"  ⚠️ Telegram not configured - alert not sent")
+            if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+                print("  ⚠️ Telegram not configured (TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID) - alert not sent")
                 return
-            
-            import aiohttp
-            
+
             url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
             
             # Urgency indicator
@@ -275,16 +287,23 @@ class PatternScreener:
 {f"⚠️ MARKET CLOSING SOON!" if final_scan else ""}
 """
             
-            async with aiohttp.ClientSession() as session:
-                async with session.post(url, json={
-                    "chat_id": TELEGRAM_USER_ID,
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                payload = {
+                    "chat_id": TELEGRAM_CHAT_ID,
                     "text": message,
                     "parse_mode": "Markdown"
-                }) as resp:
-                    if resp.status == 200:
-                        print(f"    ✅ Alert sent for {symbol} {signal.pattern.value}")
-                    else:
-                        print(f"    ⚠️ Failed to send alert: {resp.status}")
+                }
+                resp = await client.post(url, json=payload)
+
+                # Markdown can fail with HTTP 400 on certain characters; retry as plain text
+                if resp.status_code == 400:
+                    payload.pop("parse_mode", None)
+                    resp = await client.post(url, json=payload)
+
+                if resp.status_code == 200:
+                    print(f"    ✅ Alert sent for {symbol} {signal.pattern.value}")
+                else:
+                    print(f"    ⚠️ Failed to send alert: {resp.status_code} {resp.text[:140]}")
                         
         except Exception as e:
             print(f"    ⚠️ Error sending Telegram alert: {e}")
@@ -301,30 +320,28 @@ class PatternScreener:
         return MARKET_OPEN <= current_time <= MARKET_CLOSE
     
     def _minutes_to_market_open(self) -> float:
-        """Calculate minutes until market opens"""
+        """Calculate minutes until market opens (timezone-safe IST)"""
         ist = pd.Timestamp.now(tz='Asia/Kolkata')
-        
-        # If weekend, calculate to next Monday
+
+        # If weekend, calculate to next Monday open in IST
         if ist.weekday() >= 5:
             days_until_monday = 7 - ist.weekday()
-            next_open = ist + timedelta(days=days_until_monday)
-            next_open = next_open.replace(hour=9, minute=15)
-            return (next_open - ist).total_seconds() / 60
-        
+            next_open = (ist + timedelta(days=days_until_monday)).replace(hour=9, minute=15, second=0, microsecond=0)
+            return max(0, (next_open - ist).total_seconds() / 60)
+
         current_time = ist.strftime('%H:%M')
-        
         if current_time < MARKET_OPEN:
-            open_time = datetime.strptime(MARKET_OPEN, '%H:%M').time()
-            target = datetime.combine(ist.date(), open_time)
-            return (target - ist).total_seconds() / 60
-        
+            open_hour, open_minute = map(int, MARKET_OPEN.split(':'))
+            target = ist.replace(hour=open_hour, minute=open_minute, second=0, microsecond=0)
+            return max(0, (target - ist).total_seconds() / 60)
+
         return 0
-    
+
     def _minutes_to_close(self) -> float:
-        """Calculate minutes until market close"""
+        """Calculate minutes until market close (timezone-safe IST)"""
         ist = pd.Timestamp.now(tz='Asia/Kolkata')
-        close_time = datetime.strptime(MARKET_CLOSE, '%H:%M').time()
-        target = datetime.combine(ist.date(), close_time)
+        close_hour, close_minute = map(int, MARKET_CLOSE.split(':'))
+        target = ist.replace(hour=close_hour, minute=close_minute, second=0, microsecond=0)
         return max(0, (target - ist).total_seconds() / 60)
     
     def _get_scan_interval(self) -> int:
