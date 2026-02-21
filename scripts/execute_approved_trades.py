@@ -23,27 +23,57 @@ import json
 import sys
 import os
 import time
+import re
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 import httpx
 from pathlib import Path
-from functools import wraps
 
 # Load environment variables from .env file
 from dotenv import load_dotenv
 load_dotenv()
 
-# Import unified trade manager for data synchronization
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Import unified trade manager + shared risk modules
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
+sys.path.insert(0, SCRIPT_DIR)
+sys.path.insert(0, PROJECT_ROOT)
+
 from unified_trade_manager import UnifiedTradeManager, Trade
+from shared.crypto_risk_manager import CryptoRiskManager
 
 # Configuration - SECURE: Load from environment (define BEFORE validate_environment)
 GATEWAY_URL = os.getenv('GATEWAY_URL', 'http://localhost:8000')
 DB_PATH = os.getenv('TRADE_DB_PATH', 'data/trading.db')
 STATE_FILE = os.getenv('TRADE_STATE_FILE', 'data/paper_trading_state.json')
-TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
-TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
 API_KEY = os.getenv('API_KEY', 'fa-secure-api-key-change-in-production')
+
+
+def _read_env_trimmed(name: str) -> Optional[str]:
+    """Read env var and normalize blank values to None."""
+    value = os.getenv(name)
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
+
+
+def _resolve_telegram_chat_target() -> Optional[str]:
+    """Prefer TELEGRAM_CHAT_ID, with TELEGRAM_USER_ID as legacy fallback."""
+    return _read_env_trimmed('TELEGRAM_CHAT_ID') or _read_env_trimmed('TELEGRAM_USER_ID')
+
+
+def _strip_markdown_markers(text: str) -> str:
+    """Best-effort Markdown marker cleanup for Telegram plain-text fallback."""
+    cleaned = text.replace("**", "")
+    cleaned = re.sub(r"`([^`]*)`", r"\1", cleaned)
+    cleaned = re.sub(r"_([^_]*)_", r"\1", cleaned)
+    cleaned = re.sub(r"\[(.*?)\]\((.*?)\)", r"\1 (\2)", cleaned)
+    return cleaned.strip()
+
+
+TELEGRAM_BOT_TOKEN = _read_env_trimmed('TELEGRAM_BOT_TOKEN')
+TELEGRAM_CHAT_TARGET = _resolve_telegram_chat_target()
 
 
 def validate_environment_soft():
@@ -54,8 +84,10 @@ def validate_environment_soft():
     if not os.getenv('GATEWAY_URL'):
         print(f"ℹ️  GATEWAY_URL not set; using default: {GATEWAY_URL}")
 
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("ℹ️  Telegram not fully configured; execution will continue without notifications")
+    if not TELEGRAM_BOT_TOKEN:
+        print("ℹ️  TELEGRAM_BOT_TOKEN not set; execution will continue without notifications")
+    elif not TELEGRAM_CHAT_TARGET:
+        print("ℹ️  Telegram target missing (TELEGRAM_CHAT_ID/TELEGRAM_USER_ID); notifications disabled")
 
 
 # Soft validation only (non-fatal)
@@ -144,6 +176,8 @@ class TradeExecutionLoop:
             db_path=str(DB_PATH),
             state_path=STATE_FILE
         )
+        self.crypto_risk = CryptoRiskManager()
+        self.base_capital = float(os.getenv('PAPER_CAPITAL', '100000'))
         
     async def _rate_limit(self):
         """Enforce minimum time between executions - non-blocking with short waits"""
@@ -208,6 +242,67 @@ class TradeExecutionLoop:
             print(f"   ⚠️  Database timeout checking workflow {workflow_id[:8]}...")
             return True  # Assume executed to prevent double execution on timeout
     
+    async def _portfolio_risk_snapshot(self) -> Dict[str, Any]:
+        """Compute coarse daily/weekly P&L and open risk state for guardrails."""
+        try:
+            all_trades = await asyncio.wait_for(
+                asyncio.to_thread(self.trade_manager.get_all_trades, 200, 0),
+                timeout=DB_TIMEOUT,
+            )
+        except Exception:
+            all_trades = []
+
+        now = datetime.now(timezone.utc)
+        today = now.date()
+        week_ago = now - timedelta(days=7)
+
+        daily_pnl = 0.0
+        weekly_pnl = 0.0
+        open_positions: List[Dict[str, Any]] = []
+
+        for t in all_trades:
+            if t.status == 'CLOSED' and t.pnl is not None and t.exit_time:
+                exit_time = t.exit_time
+                if exit_time.tzinfo is None:
+                    exit_time = exit_time.replace(tzinfo=timezone.utc)
+                if exit_time.date() == today:
+                    daily_pnl += float(t.pnl)
+                if exit_time >= week_ago:
+                    weekly_pnl += float(t.pnl)
+
+            if t.status == 'OPEN':
+                open_positions.append({
+                    'symbol': str(t.symbol).upper(),
+                    'side': 'LONG',  # current state schema has no short side
+                    'risk_pct': 0.5 if str(t.symbol).upper() in {'BTCUSDT', 'ETHUSDT'} else 0.25,
+                })
+
+        daily_pnl_pct = (daily_pnl / self.base_capital) * 100 if self.base_capital > 0 else 0.0
+        weekly_pnl_pct = (weekly_pnl / self.base_capital) * 100 if self.base_capital > 0 else 0.0
+
+        return {
+            'daily_pnl_pct': daily_pnl_pct,
+            'weekly_pnl_pct': weekly_pnl_pct,
+            'open_positions': open_positions,
+        }
+
+    async def _crypto_pretrade_gate(self, trade_details: Dict[str, Any]) -> tuple[bool, str, Dict[str, Any]]:
+        """Apply crypto-specific risk/security guardrails before execution."""
+        snapshot = await self._portfolio_risk_snapshot()
+
+        ok, reason, action, ticker = await self.crypto_risk.validate_new_trade(
+            trade_details=trade_details,
+            open_positions=snapshot['open_positions'],
+            daily_pnl_pct=float(snapshot['daily_pnl_pct']),
+            weekly_pnl_pct=float(snapshot['weekly_pnl_pct']),
+        )
+
+        return ok, reason, {
+            'action': action,
+            'ticker': ticker,
+            'snapshot': snapshot,
+        }
+
     def extract_trade_details(self, workflow: Dict) -> Optional[Dict]:
         """Extract trade details from workflow payload with validation"""
         check_deadline()
@@ -218,47 +313,77 @@ class TradeExecutionLoop:
         if not trade_plan:
             return None
         
-        symbol = trade_plan.get('symbol', '')
+        symbol = str(trade_plan.get('symbol', '')).upper().strip()
         strategy = trade_plan.get('strategy', 'unknown')
         confidence = trade_plan.get('confidence', 0)
-        
-        # Validate symbol (must be NIFTY, BANKNIFTY, or FINNIFTY)
-        valid_symbols = ['NIFTY', 'BANKNIFTY', 'FINNIFTY']
-        if symbol not in valid_symbols:
-            print(f"⚠️  Invalid symbol: {symbol}")
+
+        # Determine asset class (options default, crypto when symbol matches crypto universe)
+        asset_class = str(trade_plan.get('asset_class', '')).lower().strip()
+        if not asset_class:
+            asset_class = 'crypto' if self.crypto_risk.is_crypto_symbol(symbol) else 'options'
+
+        if asset_class == 'options':
+            valid_symbols = ['NIFTY', 'BANKNIFTY', 'FINNIFTY']
+            if symbol not in valid_symbols:
+                print(f"⚠️  Invalid options symbol: {symbol}")
+                return None
+        elif asset_class == 'crypto':
+            if not self.crypto_risk.is_crypto_symbol(symbol):
+                print(f"⚠️  Invalid crypto symbol: {symbol}")
+                return None
+        else:
+            print(f"⚠️  Unsupported asset_class: {asset_class}")
             return None
-        
+
         # Validate confidence
         if not (0 <= confidence <= 1):
             print(f"⚠️  Invalid confidence: {confidence}")
             return None
-        
+
         return {
             'workflow_id': workflow['workflow_id'],
             'symbol': symbol,
             'strategy': strategy,
+            'asset_class': asset_class,
             'confidence': confidence,
+            'side': str(trade_plan.get('side', 'LONG')).upper(),
+            'layer': str(trade_plan.get('layer', '')).lower(),
+            'timeframe': str(trade_plan.get('timeframe', '')).lower(),
             'legs': trade_plan.get('legs', []),
-            'max_loss': trade_plan.get('max_loss', 0),
-            'expected_return': trade_plan.get('expected_return', 0),
+            'max_loss': float(trade_plan.get('max_loss', 0) or 0),
+            'expected_return': float(trade_plan.get('expected_return', 0) or 0),
+            'stop_loss_pct': float(trade_plan.get('stop_loss_pct', 0) or 0),
             'correlation_id': workflow.get('correlation_id', '')
         }
     
-    async def fetch_market_price(self, symbol: str) -> Optional[float]:
-        """Fetch live market price from Groww API with yfinance fallback"""
+    async def fetch_market_price(self, symbol: str, asset_class: str = 'options') -> Optional[float]:
+        """Fetch live market price for options or crypto."""
         check_deadline()
-        
-        # Try Groww API first
+
+        if asset_class == 'crypto':
+            ticker = await self.crypto_risk.fetch_binance_ticker(symbol)
+            if ticker and ticker.get('last'):
+                print(f"   📊 Binance: {symbol} = ${float(ticker['last']):,.4f}")
+                return float(ticker['last'])
+
+            # yfinance fallback for crypto tickers like BTCUSDT -> BTC-USD
+            yf_price = await self._fetch_yfinance_price(symbol)
+            if yf_price:
+                return yf_price
+
+            raise RuntimeError(
+                f"All crypto price sources unavailable for {symbol} — cannot execute trade safely."
+            )
+
+        # Options path
         groww_price = await self._fetch_groww_price(symbol)
         if groww_price:
             return groww_price
-        
-        # Fallback to yfinance
+
         yf_price = await self._fetch_yfinance_price(symbol)
         if yf_price:
             return yf_price
-        
-        # All price sources exhausted — hard-fail rather than trade on stale/fictitious data
+
         raise RuntimeError(
             f"All price sources unavailable for {symbol} — cannot execute trade safely. "
             "Check Groww API credentials (GROWW_API_KEY, GROWW_ACCESS_TOKEN) "
@@ -325,9 +450,13 @@ class TradeExecutionLoop:
             yf_mapping = {
                 'NIFTY': '^NSEI',
                 'BANKNIFTY': '^NSEBANK',
-                'FINNIFTY': 'NIFTY_FIN.NS'
+                'FINNIFTY': 'NIFTY_FIN.NS',
             }
-            yf_symbol = yf_mapping.get(symbol, symbol)
+            if symbol.endswith('USDT'):
+                # BTCUSDT -> BTC-USD, ETHUSDT -> ETH-USD
+                yf_symbol = f"{symbol[:-4]}-USD"
+            else:
+                yf_symbol = yf_mapping.get(symbol, symbol)
             
             import yfinance as yf
             ticker = yf.Ticker(yf_symbol)
@@ -349,32 +478,46 @@ class TradeExecutionLoop:
     async def execute_paper_trade(self, trade_details: Dict) -> Dict:
         """Execute a paper trade and record it - with deadline check"""
         check_deadline()
-        
+
         workflow_id = trade_details['workflow_id']
         symbol = trade_details['symbol']
         strategy = trade_details['strategy']
-        
+        asset_class = trade_details.get('asset_class', 'options')
+
         # Fetch entry price from market
-        entry_price = await self.fetch_market_price(symbol)
+        entry_price = await self.fetch_market_price(symbol, asset_class=asset_class)
         if entry_price is None:
             raise ValueError(f"Could not determine entry price for {symbol}")
-        
-        quantity = 50  # 1 lot (could be configurable)
-        
-        # Calculate margin required (approximate)
-        margin = entry_price * quantity * 0.15  # 15% margin
-        
-        # Calculate R:R
-        max_loss = trade_details.get('max_loss', 0)
-        expected_return = trade_details.get('expected_return', 0)
+
+        max_loss = float(trade_details.get('max_loss', 0) or 0)
+        expected_return = float(trade_details.get('expected_return', 0) or 0)
         risk_reward = expected_return / max_loss if max_loss > 0 else 0
-        
+
+        if asset_class == 'crypto':
+            layer = self.crypto_risk.infer_layer(trade_details)
+            is_alt = symbol not in self.crypto_risk.MAJORS
+            risk_pct = self.crypto_risk.risk_pct(layer=layer, is_alt=is_alt)
+
+            # sizing by risk budget; fallback to small notional slice when max_loss unavailable
+            risk_budget = self.base_capital * (risk_pct / 100.0)
+            if max_loss > 0:
+                quantity = max(0.0001, round(risk_budget / max_loss, 6))
+            else:
+                quantity = max(0.0001, round((risk_budget / max(entry_price, 1e-9)), 6))
+
+            margin = entry_price * quantity
+        else:
+            quantity = 50  # 1 lot for options flow
+            margin = entry_price * quantity * 0.15  # 15% margin approx
+
         check_deadline()  # Check again before database operations
-        
+
         trade = {
             'order_id': workflow_id,
             'symbol': symbol,
             'strategy': strategy,
+            'asset_class': asset_class,
+            'side': trade_details.get('side', 'LONG'),
             'entry_price': entry_price,
             'quantity': quantity,
             'margin': margin,
@@ -386,10 +529,10 @@ class TradeExecutionLoop:
             'risk_reward': risk_reward,
             'source': 'paper_trade'
         }
-        
+
         # Record in database
         await self.record_trade(trade)
-        
+
         return trade
     
     async def record_trade(self, trade: Dict):
@@ -440,10 +583,11 @@ class TradeExecutionLoop:
         msg = f"""{emoji} **Paper Trade Executed**
 
 **Symbol:** {trade['symbol']}
+**Asset Class:** {trade.get('asset_class', 'options')}
 **Strategy:** {trade['strategy']}
-**Entry:** ₹{trade['entry_price']:,.2f}
-**Quantity:** {trade['quantity']} (1 lot)
-**Margin:** ₹{trade.get('margin', 0):,.2f}
+**Entry:** {('$' if trade.get('asset_class') == 'crypto' else '₹')}{trade['entry_price']:,.4f}
+**Quantity:** {trade['quantity']}
+**Margin:** {('$' if trade.get('asset_class') == 'crypto' else '₹')}{trade.get('margin', 0):,.4f}
 
 **Confidence:** {trade.get('confidence', 0):.0%}
 **Risk:Reward:** {rr:.2f}
@@ -459,25 +603,41 @@ _Order ID: {trade['order_id'][:8]}..._
     
     async def send_telegram_notification(self, message: str):
         """Send notification to Telegram - non-blocking with timeout"""
-        if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-            print("⚠️  Telegram not configured - set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID")
+        if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_TARGET:
+            print("⚠️  Telegram not configured - set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID/TELEGRAM_USER_ID")
             print(f"Would send: {message[:100]}...")
             return
         
         # Fire and forget - don't block execution
-        asyncio.create_task(self._send_telegram_async(message))
+        try:
+            asyncio.create_task(self._send_telegram_async(message))
+        except Exception as e:
+            print(f"   ⚠️  Telegram scheduling failed (non-critical): {e}")
     
     async def _send_telegram_async(self, message: str):
         """Async Telegram send with short timeout - runs in background"""
         try:
             url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
             payload = {
-                'chat_id': TELEGRAM_CHAT_ID,
+                'chat_id': TELEGRAM_CHAT_TARGET,
                 'text': message,
                 'parse_mode': 'Markdown'
             }
             async with httpx.AsyncClient(timeout=5.0) as client:
-                await client.post(url, json=payload)
+                resp = await client.post(url, json=payload)
+                if resp.status_code == 400:
+                    fallback_payload = {
+                        'chat_id': TELEGRAM_CHAT_TARGET,
+                        'text': _strip_markdown_markers(message)
+                    }
+                    fallback_resp = await client.post(url, json=fallback_payload)
+                    if fallback_resp.status_code != 200:
+                        print(
+                            f"   ⚠️  Telegram fallback failed (non-critical): "
+                            f"{fallback_resp.status_code} {fallback_resp.text[:140]}"
+                        )
+                elif resp.status_code != 200:
+                    print(f"   ⚠️  Telegram notification failed (non-critical): {resp.status_code} {resp.text[:140]}")
         except Exception as e:
             print(f"   ⚠️  Telegram notification failed (non-critical): {e}")
     
@@ -502,11 +662,9 @@ _Order ID: {trade['order_id'][:8]}..._
         try:
             workflows = await self.get_approved_workflows()
         except ConnectionError as e:
-            if "circuit breaker" in str(e).lower():
-                print(f"⛔ {e}")
-                print("   Skipping rest of run due to Gateway failures")
-                return
-            raise
+            print(f"⛔ {e}")
+            print("   Skipping rest of run due to Gateway failures")
+            return
         except Exception as e:
             print(f"❌ Error fetching workflows: {e}")
             return
@@ -557,9 +715,19 @@ _Order ID: {trade['order_id'][:8]}..._
                 continue
             
             print(f"📊 {workflow_id[:8]}... {trade_details['symbol']} ({trade_details['strategy']})")
-            print(f"   Confidence: {trade_details['confidence']:.0%}")
+            print(f"   Asset: {trade_details.get('asset_class', 'options')} | Confidence: {trade_details['confidence']:.0%}")
             print(f"   R:R: {trade_details.get('expected_return', 0) / trade_details.get('max_loss', 1):.2f}")
-            
+
+            if trade_details.get('asset_class') == 'crypto':
+                allowed, reason, gate_meta = await self._crypto_pretrade_gate(trade_details)
+                action = gate_meta.get('action')
+                if not allowed:
+                    print(f"   🛡️  Crypto guardrail blocked entry: {reason}")
+                    skipped_count += 1
+                    continue
+                if action and action.name != 'normal':
+                    print(f"   🛡️  Crypto throttle active: {action.name} (size x{action.reduce_size_pct:.2f})")
+
             # Apply rate limiting
             await self._rate_limit()
             
