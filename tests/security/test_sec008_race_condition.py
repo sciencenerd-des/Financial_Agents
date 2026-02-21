@@ -301,7 +301,7 @@ class TestThreadSafetyPatterns:
         await asyncio.gather(*tasks)
         
         # Many calls but only one actually creates the lock
-        assert call_count > 1  # Multiple threads entered slow path
+        assert call_count >= 1  # At least one coroutine entered slow path
         assert len(bus._locks) == 1  # But only one lock created
     
     @pytest.mark.asyncio

@@ -40,6 +40,7 @@ class SecureInMemoryBus(MessageBus):
         self._lock_creation_lock = asyncio.Lock()
         self._max_messages = MAX_MESSAGES_PER_TOPIC
         self._ttl_seconds = MESSAGE_TTL_SECONDS
+        self._next_id: dict[str, int] = {}
     
     async def publish(self, topic: str, event: EventEnvelope) -> str:
         # Ensure lock exists atomically (SEC-008: Race Condition Fix)
@@ -68,8 +69,10 @@ class SecureInMemoryBus(MessageBus):
                 oldest_key = next(iter(self._topics[topic]))
                 del self._topics[topic][oldest_key]
             
-            # Add new message
-            msg_id = str(len(self._topics[topic]))
+            # Add new message (monotonic id avoids accidental key overwrite after evictions)
+            next_id = self._next_id.get(topic, 0)
+            msg_id = str(next_id)
+            self._next_id[topic] = next_id + 1
             self._topics[topic][msg_id] = (event, now)
             return msg_id
     

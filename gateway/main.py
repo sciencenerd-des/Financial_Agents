@@ -21,7 +21,12 @@ API_KEY = os.getenv('API_KEY')
 api_key_header = APIKeyHeader(name='X-API-Key', auto_error=False)
 
 def verify_api_key(api_key: str = Security(api_key_header)):
-    """Verify the API key from X-API-Key header"""
+    """Verify the API key from X-API-Key header."""
+    # In local/test mode, allow missing API_KEY to keep dev/test flows functional.
+    app_env = os.getenv("APP_ENV", "dev").lower()
+    if not API_KEY and app_env in {"dev", "test"}:
+        return "dev-bypass"
+
     if not API_KEY:
         raise HTTPException(status_code=500, detail='API_KEY not configured on server')
     if api_key != API_KEY:

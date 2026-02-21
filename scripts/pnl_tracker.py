@@ -24,10 +24,12 @@ def validate_symbol(symbol: str) -> str:
     """Validate trading symbol format"""
     if not symbol or not isinstance(symbol, str):
         raise ValueError("Symbol must be a non-empty string")
-    # Allow alphanumeric, spaces for indices like "NIFTY 50"
-    if not re.match(r'^[A-Z][A-Z0-9\s]{1,19}$', symbol.upper()):
+
+    normalized = symbol.strip().upper()
+    # 3-10 chars, uppercase alnum only (e.g., NIFTY, NIFTY50, RELIANCE)
+    if not re.match(r'^[A-Z][A-Z0-9]{2,9}$', normalized):
         raise ValueError(f"Invalid symbol format: {symbol}")
-    return symbol.upper()
+    return normalized
 
 
 def validate_date_range(start: str, end: str) -> Tuple[str, str]:
@@ -229,7 +231,7 @@ class PnLTracker:
         days = validate_days(days)
         
         with get_db_connection(str(self.db_path)) as conn:
-            # Overall stats - NOW PARAMETERIZED (was: .format(days))
+            # Overall stats - parameterized query (no string interpolation)
             cursor = conn.execute("""
                 SELECT 
                     COUNT(*) as total_trades,
@@ -249,7 +251,7 @@ class PnLTracker:
             total_pnl = row[3] or 0
             avg_pnl = row[4] or 0
             
-            # Daily breakdown - NOW PARAMETERIZED (was: .format(days))
+            # Daily breakdown - parameterized query (no string interpolation)
             cursor = conn.execute("""
                 SELECT 
                     date(exit_time) as date,

@@ -73,6 +73,10 @@ class InMemoryBus(MessageBus):
         self._lock_creation_lock = asyncio.Lock()
         logger.info("Initialized InMemoryBus")
 
+    def get_lock_count(self) -> int:
+        """Expose lock count for diagnostics/tests."""
+        return len(self._locks)
+
     async def publish(self, topic: str, event: EventEnvelope) -> str:
         # Ensure lock exists atomically
         if topic not in self._locks:
