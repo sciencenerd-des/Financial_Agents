@@ -25,8 +25,7 @@ class MarketPhase(str, Enum):
     AVOID_WINDOW = "avoid_window"  # First 10 min after open
     PRIME_MORNING = "prime_morning"  # 9:25 - 12:00
     MIDDAY_CHOP = "midday_chop"  # 12:00 - 14:00
-    PRIME_AFTERNOON = "prime_afternoon"  # 14:00 - 15:30
-    LAST_HOUR = "last_hour"  # 14:30 - 15:30
+    PRIME_AFTERNOON = "prime_afternoon"  # 14:00 - 15:30 (includes last hour)
     POST_MARKET = "post_market"
     WEEKEND = "weekend"
 

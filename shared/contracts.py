@@ -12,11 +12,13 @@ TOPICS = {
     "market.regime",
     "market.iv_surface",
     "market.flow",
+    "perception.alerts",
     "trade.plan",
     "trade.audit",
     "portfolio.state",
     "portfolio.adjustment",
     "report.narrative",
+    "regulatory.alert",
 }
 
 

@@ -355,11 +355,11 @@ class TestNestedPayloadLimits:
     
     def test_deeply_nested_payload(self, limiter):
         """Test that deeply nested payloads are checked."""
-        # Create deeply nested structure
+        # Create deeply nested structure that exceeds 512KB
         payload = {}
         current = payload
         for i in range(100):
-            current["nested"] = {"index": i, "data": "x" * 1000}
+            current["nested"] = {"index": i, "data": "x" * 6000}
             current = current["nested"]
         
         with pytest.raises(ResponseSizeError):

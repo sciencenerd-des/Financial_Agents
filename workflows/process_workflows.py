@@ -293,7 +293,7 @@ class ProcessWorkflowRunner:
                     ],
                     response_schema=spec.response_schema,
                     temperature=0.0,
-                    max_tokens=420,
+                    max_tokens=800,  # FIX (BUG-03): Increased from 420 to 800
                 )
             )
             envelope = self._validate_envelope(spec, response.content)
@@ -387,7 +387,7 @@ class ProcessWorkflowRunner:
                     ],
                     response_schema=spec.response_schema,
                     temperature=0.0,
-                    max_tokens=320,
+                    max_tokens=600,  # FIX (BUG-03): Increased from 320 to 600
                 )
             )
         except Exception:

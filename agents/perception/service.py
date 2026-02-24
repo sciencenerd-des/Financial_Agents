@@ -14,6 +14,10 @@ from shared.contracts import (
     new_event,
 )
 from shared.messaging import MessageBus
+from agents.perception.regime_classifier import RegimeClassifier
+from agents.perception.iv_surface import IVSurfaceEngine
+from agents.perception.flow_detector import FlowDetector
+from agents.perception.alert_engine import AlertEngine
 
 
 class PerceptionService:
@@ -21,25 +25,62 @@ class PerceptionService:
         self._market_data = market_data
         self._memory_store = memory_store
         self._bus = bus
+        self._classifier = RegimeClassifier()
+        self._iv_engine = IVSurfaceEngine(beta=0.5)
+        self._flow_detector = FlowDetector()
+        self._alert_engine = AlertEngine()
+        # In a live setup we load model here: self._classifier.load_model("path.pkl")
 
     async def evaluate(self, request: PerceptionEvaluateRequest) -> PerceptionEvaluateResponse:
         snapshots = await self._market_data.snapshot(request.symbols, request.expiry)
         primary = snapshots[0] if snapshots else {"symbol": request.symbols[0], "quote": {}, "option_chain": {}}
         derived = self._derive_features(primary, request.features)
 
-        regime, confidence, regime_priority = self._classify_regime(derived)
-        iv_payload = {
-            "symbol": primary.get("symbol"),
-            "iv_percentile": derived["iv_percentile"],
-            "skew_regime": "steep" if derived["iv_percentile"] >= 0.75 else "normal",
-            "volatility_context": "elevated" if derived["realized_vol"] >= 0.25 else "stable",
-        }
-        flow_payload = {
-            "symbol": primary.get("symbol"),
-            "pcr": derived["pcr"],
-            "trend_strength": derived["trend_strength"],
-            "flow_signal": "risk_off" if derived["pcr"] >= 1.2 else "risk_on",
-        }
+        regime_pred = self._classifier.predict_regime(derived)
+        regime = regime_pred["regime"]
+        confidence = regime_pred["probability"]
+        regime_priority = Priority.CRITICAL if regime_pred["is_transition"] else Priority.NORMAL
+
+        # ---- SABR IV Surface ------------------------------------------------
+        option_chain = primary.get("option_chain", {}) if isinstance(primary, dict) else {}
+        chain_strikes = option_chain.get("strikes", [])
+        chain_ivs = option_chain.get("ivs", [])
+        spot = float(primary.get("quote", {}).get("last_price", 0) or 0)
+
+        if chain_strikes and chain_ivs and len(chain_strikes) >= 3 and spot > 0:
+            # crude forward approximation (no risk-free rate adjustment)
+            forward = spot
+            tte = max(option_chain.get("time_to_expiry", 7 / 365.0), 1 / 365.0)
+            self._iv_engine.calibrate(forward, chain_strikes, chain_ivs, tte)
+            iv_payload = self._iv_engine.to_payload(str(primary.get("symbol")), chain_strikes, chain_ivs)
+        else:
+            # Fallback legacy payload when chain data is insufficient
+            iv_payload = {
+                "symbol": primary.get("symbol"),
+                "iv_percentile": derived.get("iv_percentile_rank", 0.5),
+                "skew_regime": "steep" if derived.get("iv_percentile_rank", 0.5) >= 0.75 else "normal",
+                "volatility_context": "elevated" if derived.get("realized_vol_20d", 0.15) >= 0.25 else "stable",
+            }
+        # ---- Institutional Flow Detector ------------------------------------
+        chain_call_oi = option_chain.get("call_oi", [])
+        chain_put_oi = option_chain.get("put_oi", [])
+
+        if chain_strikes and chain_call_oi and chain_put_oi and spot > 0:
+            flow_signal = self._flow_detector.detect_flow_signals(
+                spot=spot,
+                strikes=chain_strikes,
+                call_oi=chain_call_oi,
+                put_oi=chain_put_oi,
+            )
+            flow_payload = self._flow_detector.to_payload(str(primary.get("symbol")), flow_signal)
+        else:
+            # Fallback legacy payload
+            flow_payload = {
+                "symbol": primary.get("symbol"),
+                "pcr": derived.get("pcr_oi", 1.0),
+                "trend_strength": derived.get("return_momentum_5d", 0.0),
+                "flow_signal": "risk_off" if derived.get("pcr_oi", 1.0) >= 1.2 else "risk_on",
+            }
         regime_payload = {
             "symbol": primary.get("symbol"),
             "regime": regime,
@@ -78,6 +119,26 @@ class PerceptionService:
         await self._bus.publish(regime_event.topic, regime_event)
         await self._bus.publish(iv_event.topic, iv_event)
         await self._bus.publish(flow_event.topic, flow_event)
+
+        # ---- Three-Tier Alert System ----------------------------------------
+        iv_anomalies = iv_payload.get("anomalies", []) if isinstance(iv_payload, dict) else []
+        alerts = self._alert_engine.classify_alerts(
+            regime_pred=regime_pred,
+            iv_anomalies=iv_anomalies,
+            flow_signal=flow_payload if isinstance(flow_payload, dict) else None,
+        )
+        if alerts:
+            alert_payload = AlertEngine.alerts_to_payload(alerts)
+            alert_event = new_event(
+                source_agent=AgentName.PERCEPTION,
+                target_agent="all",
+                topic="perception.alerts",
+                correlation_id=request.correlation_id,
+                payload=alert_payload,
+                confidence=confidence,
+                priority=Priority.HIGH if alert_payload.get("has_critical") else Priority.NORMAL,
+            )
+            await self._bus.publish(alert_event.topic, alert_event)
 
         symbol = str(primary.get("symbol", request.symbols[0]))
         await self._memory_store.add(
@@ -223,37 +284,24 @@ class PerceptionService:
         option_chain = snapshot.get("option_chain", {}) if isinstance(snapshot, dict) else {}
         quote = snapshot.get("quote", {}) if isinstance(snapshot, dict) else {}
 
-        realized_vol = float(explicit.get("realized_vol", abs(float(quote.get("change_pct", 0.0))) / 10 + 0.12))
-        iv_percentile = float(explicit.get("iv_percentile", option_chain.get("iv_percentile", 0.55)))
-        pcr = float(explicit.get("pcr", option_chain.get("pcr", 0.95)))
-        trend_strength = float(explicit.get("trend_strength", min(1.0, abs(float(quote.get("change_pct", 0.0))) * 2)))
+        # Mocks calculation of the 7 official architecture features
+        change_pct = abs(float(quote.get("change_pct", 0.0))) / 100.0
+
+        return_momentum = float(explicit.get("return_momentum_5d", change_pct))
+        realized_vol = float(explicit.get("realized_vol_20d", change_pct * 10 + 0.10))
+        iv_percentile = float(explicit.get("iv_percentile_rank", option_chain.get("iv_percentile", 0.55)))
+        volume_ratio = float(explicit.get("volume_ratio", 1.0))
+        breadth_ratio = float(explicit.get("breadth_ratio", 1.0))
+        pcr = float(explicit.get("pcr_oi", option_chain.get("pcr", 0.95)))
+        order_book_imbalance = float(explicit.get("order_book_imbalance", 0.0))
 
         return {
-            "realized_vol": max(0.01, min(realized_vol, 1.0)),
-            "iv_percentile": max(0.0, min(iv_percentile, 1.0)),
-            "pcr": max(0.1, min(pcr, 3.0)),
-            "trend_strength": max(0.0, min(trend_strength, 1.0)),
+            "return_momentum_5d": return_momentum,
+            "realized_vol_20d": realized_vol,
+            "iv_percentile_rank": max(0.0, min(iv_percentile, 1.0)),
+            "volume_ratio": volume_ratio,
+            "breadth_ratio": breadth_ratio,
+            "pcr_oi": max(0.1, min(pcr, 3.0)),
+            "order_book_imbalance": order_book_imbalance,
         }
 
-    @staticmethod
-    def _classify_regime(features: dict[str, float]) -> tuple[str, float, Priority]:
-        rv = features["realized_vol"]
-        ivp = features["iv_percentile"]
-        trend = features["trend_strength"]
-        pcr = features["pcr"]
-
-        if rv >= 0.28 and ivp >= 0.70:
-            regime = "high_vol_breakout"
-            priority = Priority.HIGH
-        elif rv <= 0.15 and 0.80 <= pcr <= 1.20:
-            regime = "low_vol_range"
-            priority = Priority.NORMAL
-        elif trend >= 0.65:
-            regime = "directional_trend"
-            priority = Priority.HIGH
-        else:
-            regime = "transition"
-            priority = Priority.CRITICAL
-
-        confidence = min(0.95, max(0.45, 0.55 + abs(ivp - 0.5) * 0.4 + abs(trend - 0.5) * 0.3))
-        return regime, confidence, priority

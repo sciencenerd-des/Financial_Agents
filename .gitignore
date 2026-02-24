@@ -6,3 +6,23 @@ __pycache__/
 .mypy_cache/
 coverage.xml
 htmlcov/
+
+# Runtime data files
+data/*.db
+data/*.json
+data/workflows/
+data/premarket_output/
+data/market/
+
+# Log files
+*.log
+logs/
+
+# Security audit logs
+security/audit/daily/*.log
+security/audit/daily/*.json
+
+# Runtime generated files
+*.pid
+*.sock
+.DS_Store

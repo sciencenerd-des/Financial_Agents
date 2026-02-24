@@ -21,6 +21,9 @@ from shared.contracts import (
     new_event,
 )
 from shared.messaging import MessageBus
+from agents.drafting.strategy_selector import StrategySelector
+from agents.drafting.strike_selector import StrikeSelector
+from agents.drafting.position_sizer import PositionSizer
 
 
 class DraftingService:
@@ -41,6 +44,9 @@ class DraftingService:
         self._llm = llm
         self._memory_store = memory_store
         self._bus = bus
+        self._strategy_selector = StrategySelector()
+        self._strike_selector = StrikeSelector()
+        self._position_sizer = PositionSizer()
 
     async def plan(self, request: DraftingPlanRequest) -> DraftingPlanResponse:
         context_memories = await self._memory_store.search(
@@ -52,7 +58,7 @@ class DraftingService:
                 messages=self._build_messages(request, context_memories),
                 response_schema=self._DRAFT_RESPONSE_SCHEMA,
                 temperature=0.0,
-                max_tokens=260,
+                max_tokens=1024,  # FIX (BUG-03): Increased from 260 to 1024 for complete JSON
                 idempotency_key=request.correlation_id,
             )
         )
@@ -134,16 +140,32 @@ class DraftingService:
         return [LLMMessage(role="system", content=system_prompt), LLMMessage(role="user", content=user_prompt)]
 
     def _build_trade_plan(self, request: DraftingPlanRequest, llm_content: dict) -> TradePlanPayload:
-        fallback = self._fallback_plan(request, llm_content)
+        fallback = self._quantitative_plan(request, llm_content)
         try:
             return TradePlanPayload(**fallback)
         except ValidationError:
-            repaired = self._fallback_plan(request, {})
+            repaired = self._quantitative_plan(request, {})
             return TradePlanPayload(**repaired)
 
     @staticmethod
-    def _fallback_plan(request: DraftingPlanRequest, llm_content: dict) -> dict:
-        strategy = str(llm_content.get("strategy") or "defined_risk_vertical")
+    def _calculate_atm_strike(symbol: str, current_price: float) -> float:
+        """Calculate ATM strike based on current price and symbol's strike interval."""
+        strike_intervals = {'NIFTY': 50, 'BANKNIFTY': 100, 'FINNIFTY': 50}
+        interval = strike_intervals.get(symbol.upper(), 50)
+        return round(current_price / interval) * interval
+
+    def _quantitative_plan(self, request: DraftingPlanRequest, llm_content: dict) -> dict:
+        """Build a trade plan using the quantitative pipeline."""
+        # --- Strategy selection ---
+        regime = (request.regime_context or {}).get("regime", "Unknown")
+        rec = self._strategy_selector.select(
+            bias=request.bias,
+            regime=regime,
+            horizon=request.time_horizon,
+        )
+        strategy = str(llm_content.get("strategy") or rec.strategy)
+
+        # --- Conditions from LLM or defaults ---
         entry_conditions = llm_content.get("entry_conditions") or [
             "Regime remains aligned for 2 consecutive checks",
             "Bid/ask spread below threshold",
@@ -153,15 +175,77 @@ class DraftingService:
             "Stop on thesis invalidation",
             "Exit before expiry risk window",
         ]
-        confidence = float(llm_content.get("confidence", 0.65))
+        base_confidence = float(llm_content.get("confidence", 0.65))
+        confidence = max(0.3, min(base_confidence + rec.confidence_modifier, 0.95))
 
-        long_leg = TradeLeg(action="buy", instrument="call" if request.bias == "bullish" else "put", strike=0, quantity=50, delta=0.35)
-        short_leg = TradeLeg(action="sell", instrument="call" if request.bias == "bullish" else "put", strike=0, quantity=50, delta=-0.20)
+        # --- Price & ATM ---
+        current_price = 0.0
+        if request.regime_context:
+            current_price = (
+                request.regime_context.get('spot_price', 0.0) or
+                request.regime_context.get('last_price', 0.0) or
+                request.regime_context.get('price', 0.0) or
+                (request.regime_context.get('features', {}).get('last_price', 0.0))
+            )
+        if current_price <= 0:
+            defaults = {'NIFTY': 25400, 'BANKNIFTY': 52400, 'FINNIFTY': 23400}
+            current_price = defaults.get(request.symbol.upper(), 20000)
+
+        atm_strike = self._calculate_atm_strike(request.symbol, current_price)
+
+        # --- Strike selection (if chain data available) ---
+        chain = (request.regime_context or {}).get("option_chain", {})
+        strikes_list = chain.get("strikes", [])
+        ivs_list = chain.get("ivs", [])
+        oi_list = chain.get("call_oi", [])
+        tte = chain.get("time_to_expiry", 7 / 365)
+
+        is_call = request.bias != "bearish"
+
+        if strikes_list and ivs_list and len(strikes_list) >= 3:
+            spread = self._strike_selector.select_spread_strikes(
+                spot=current_price, strikes=strikes_list, ivs=ivs_list,
+                oi=oi_list or None, is_call=is_call, tte=tte,
+            )
+            long_strike = spread["long"].strike
+            short_strike = spread["short"].strike
+        else:
+            long_strike = atm_strike
+            short_strike = atm_strike + 100 if is_call else atm_strike - 100
+
+        # --- Position sizing ---
+        risk_per_lot = abs(long_strike - short_strike) * 50  # lot_size=50 for NIFTY
+        if risk_per_lot <= 0:
+            risk_per_lot = 5000  # fallback
+
+        portfolio = request.portfolio_state or PortfolioStatePayload()
+        capital = request.risk_budget * 20  # rough capital estimate from risk budget
+        sizing = self._position_sizer.calculate_size(
+            capital=max(capital, 100_000),
+            risk_per_lot=risk_per_lot,
+            current_heat_pct=portfolio.margin_utilization * 100,
+        )
+        qty = max(sizing.lots * 50, 50)  # at least 1 lot of 50
+
+        # --- Legs ---
+        long_leg = TradeLeg(
+            action="buy",
+            instrument="call" if is_call else "put",
+            strike=long_strike,
+            quantity=qty,
+            delta=0.35,
+        )
+        short_leg = TradeLeg(
+            action="sell",
+            instrument="call" if is_call else "put",
+            strike=short_strike,
+            quantity=qty,
+            delta=-0.20,
+        )
 
         if request.bias == "neutral":
-            long_leg = TradeLeg(action="buy", instrument="call", strike=0, quantity=50, delta=0.25)
-            short_leg = TradeLeg(action="buy", instrument="put", strike=0, quantity=50, delta=-0.25)
-            strategy = "long_strangle"
+            long_leg = TradeLeg(action="buy", instrument="call", strike=atm_strike + 100, quantity=qty, delta=0.25)
+            short_leg = TradeLeg(action="buy", instrument="put", strike=atm_strike - 100, quantity=qty, delta=-0.25)
 
         return {
             "symbol": request.symbol,
@@ -172,8 +256,8 @@ class DraftingService:
             "entry_conditions": [str(x) for x in entry_conditions],
             "exit_conditions": [str(x) for x in exit_conditions],
             "legs": [long_leg.model_dump(), short_leg.model_dump()],
-            "max_loss": round(request.risk_budget * 0.95, 2),
+            "max_loss": round(sizing.total_risk or request.risk_budget * 0.95, 2),
             "expected_return": round(request.risk_budget * 1.6, 2),
-            "confidence": max(0.3, min(confidence, 0.95)),
-            "rationale": str(llm_content.get("rationale") or request.intent),
+            "confidence": confidence,
+            "rationale": str(llm_content.get("rationale") or f"{rec.rationale}; {sizing.rationale}"),
         }
