@@ -8,6 +8,7 @@ import os
 from datetime import date, datetime, timedelta, timezone
 
 from dotenv import load_dotenv
+import httpx
 import yfinance as yf
 
 # Load environment variables from .env file
@@ -32,7 +33,7 @@ from shared.contracts import (
 from shared.messaging import InMemoryBus
 from shared.option_tradability import run_contract_tradability_pass
 from shared.runtime import get_llm_client, get_market_data_provider
-from workflows.repository import InMemoryWorkflowRepository
+from workflows.repository import InMemoryWorkflowRepository, SQLWorkflowRepository
 
 
 def next_thursday_list(count: int = 4) -> list[str]:
@@ -645,6 +646,47 @@ async def first_populated_chain(provider, underlyings: list[str], expiries: list
     return None
 
 
+async def _fetch_nse_pcr() -> float | None:
+    """Fetch live Put-Call Ratio from NSE option chain API.
+
+    Returns the PCR (total PE OI / total CE OI) for NIFTY, or None if the
+    fetch fails so that callers can decide on a safe fallback.
+    """
+    url = "https://www.nseindia.com/api/option-chain-indices?symbol=NIFTY"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.nseindia.com/",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
+            # NSE requires a cookie from the homepage first
+            await client.get("https://www.nseindia.com", headers=headers)
+            resp = await client.get(url, headers=headers)
+            if resp.status_code != 200:
+                print(f"[PCR] NSE API returned HTTP {resp.status_code} — skipping live PCR")
+                return None
+            data = resp.json()
+            records = data.get("records", {}).get("data", [])
+            total_ce_oi = sum(
+                r.get("CE", {}).get("openInterest", 0) for r in records if isinstance(r, dict)
+            )
+            total_pe_oi = sum(
+                r.get("PE", {}).get("openInterest", 0) for r in records if isinstance(r, dict)
+            )
+            if total_ce_oi == 0:
+                print("[PCR] NSE data has zero CE OI — skipping live PCR")
+                return None
+            pcr = round(total_pe_oi / total_ce_oi, 4)
+            print(f"[PCR] Live NSE PCR: {pcr:.4f} (PE OI {total_pe_oi:,} / CE OI {total_ce_oi:,})")
+            return pcr
+    except Exception as exc:
+        print(f"[PCR] Failed to fetch live PCR from NSE: {exc}")
+        return None
+
+
 async def run(capital_inr: int = 2000, per_strategy_timeout: int = 120) -> dict:
     get_settings.cache_clear()
     get_market_data_provider.cache_clear()
@@ -690,7 +732,9 @@ async def run(capital_inr: int = 2000, per_strategy_timeout: int = 120) -> dict:
             },
         }
 
-    groww_snap = await asyncio.wait_for(provider.snapshot(["NIFTY", "BANKNIFTY"], expiry=primary_expiry), timeout=60)
+    # Skip provider.snapshot call that may fail with Groww - use yfinance data directly
+    # groww_snap = await asyncio.wait_for(provider.snapshot(["NIFTY", "BANKNIFTY"], expiry=primary_expiry), timeout=60)
+    groww_snap = []
 
     # Get global market data (should be ready by now)
     try:
@@ -747,7 +791,10 @@ async def run(capital_inr: int = 2000, per_strategy_timeout: int = 120) -> dict:
 
         implied_vol = float(nifty_quote.get("implied_volatility") or 0.0)
         iv_percentile = min(0.98, max(0.35, 0.50 + max(vix_jump, 0.0) + implied_vol / 1000.0))
-        pcr = 1.08 if nifty_gap_pct < 0 else 0.95
+        pcr = await _fetch_nse_pcr()  # Live PCR from NSE; None if unavailable
+        if pcr is None:
+            print("[PCR] ⚠️  Live PCR unavailable — using neutral fallback PCR=1.0 (equal PE/CE OI assumed)")
+            pcr = 1.0
         trend_strength = min(0.95, abs(nifty_gap_pct) / 2.0 + 0.2)
         realized_vol = min(0.6, 0.12 + abs(nifty_gap_pct) / 10.0)
         
@@ -784,9 +831,19 @@ async def run(capital_inr: int = 2000, per_strategy_timeout: int = 120) -> dict:
     perception = PerceptionService(RuntimeMarketProvider(), memory, bus)
     drafting = DraftingService(llm, memory, bus)
     verification = VerificationService(memory, bus, settings)
-    orchestrator = OrchestratorService(InMemoryWorkflowRepository(), bus, settings)
+    
+    # FIX (BUG-07): Switch from InMemoryWorkflowRepository to SQLWorkflowRepository for persistence
+    # Use SQLite as the database backend for workflow persistence across runs
+    db_path = os.getenv('WORKFLOW_DB_PATH', 'data/workflows.db')
+    os.makedirs(os.path.dirname(db_path), exist_ok=True) if os.path.dirname(db_path) else None
+    database_url = os.getenv('WORKFLOW_DATABASE_URL', f'sqlite+aiosqlite:///{db_path}')
+    
+    workflow_repo = SQLWorkflowRepository(database_url)
+    orchestrator = OrchestratorService(workflow_repo, bus, settings)
+    
     translation = TranslationService(llm, memory, bus)
     await orchestrator.init()
+    print(f"[Workflow Repository] Using persistent storage: {database_url}")
 
     perception_result = await asyncio.wait_for(
         perception.evaluate(
@@ -799,10 +856,9 @@ async def run(capital_inr: int = 2000, per_strategy_timeout: int = 120) -> dict:
                     "iv_percentile": iv_percentile,
                     "pcr": pcr,
                     "trend_strength": trend_strength,
-                    "data_source": data_source,
-                    "implied_volatility": implied_vol,
-                    "max_pain": max_pain,
-                    "support_resistance": support_resistance,
+                    "implied_volatility": implied_vol or 0.0,
+                    # BUG-06 VERIFIED: max_pain is converted to float with 0.0 fallback to avoid None type violation
+                    "max_pain": float(max_pain) if max_pain else 0.0,
                     "nifty_gap_pct": nifty_gap_pct,
                 },
             )
@@ -820,13 +876,59 @@ async def run(capital_inr: int = 2000, per_strategy_timeout: int = 120) -> dict:
         {"name": "Micro Iron Fly", "bias": "neutral", "risk_budget": 240, "intent": "Premium-capture test only when movement compresses and liquidity is strong."},
     ]
 
+    # Query unified_trade_manager for real portfolio state
+    from scripts.unified_trade_manager import UnifiedTradeManager
+    
+    trade_manager = UnifiedTradeManager(
+        db_path=os.getenv('TRADE_DB_PATH', 'data/trading.db'),
+        state_path=os.getenv('TRADE_STATE_FILE', 'data/paper_trading_state.json')
+    )
+    
+    # Get real portfolio state from open trades
+    open_trades = trade_manager.get_open_trades()
+    closed_trades = trade_manager.get_closed_trades(limit=100)
+    stats = trade_manager.get_stats()
+    
+    # Calculate real portfolio metrics
+    net_delta = 0.0
+    margin_utilization = 0.0
+    daily_pnl_pct = 0.0
+    
+    if open_trades:
+        # Calculate net delta from open positions
+        for trade in open_trades:
+            # Estimate delta based on strategy type
+            if 'call' in trade.strategy.lower() or trade.strategy.lower() in ['bull_call_spread', 'covered_call']:
+                trade_delta = 0.35 * trade.quantity  # Approximate delta for long call
+            elif 'put' in trade.strategy.lower() or trade.strategy.lower() in ['bear_put_spread']:
+                trade_delta = -0.35 * trade.quantity  # Approximate delta for long put
+            else:
+                trade_delta = 0.0
+            net_delta += trade_delta
+        
+        # Calculate margin utilization
+        total_margin = sum(t.margin for t in open_trades if t.margin)
+        capital = trade_manager.capital
+        margin_utilization = total_margin / capital if capital > 0 else 0.0
+    
+    # Calculate daily P&L from recent closed trades
+    today = date.today()
+    todays_trades = [t for t in closed_trades 
+                     if t.exit_time and t.exit_time.date() == today and t.pnl is not None]
+    if todays_trades:
+        daily_pnl = sum(t.pnl for t in todays_trades)
+        daily_pnl_pct = daily_pnl / trade_manager.capital if trade_manager.capital > 0 else 0.0
+    
     portfolio_state = PortfolioStatePayload(
         portfolio_id="paper-2000",
-        net_delta=0.0,
+        net_delta=net_delta,  # FIX (BUG-05): Real net_delta from open positions
         net_vega_pct=0.01,
-        margin_utilization=0.10,
-        daily_pnl_pct=0.0,
+        margin_utilization=margin_utilization,  # FIX (BUG-05): Real margin utilization
+        daily_pnl_pct=daily_pnl_pct,  # FIX (BUG-05): Real daily P&L
     )
+    
+    print(f"[Portfolio State] Open positions: {len(open_trades)}, Net delta: {net_delta:.2f}, "
+          f"Margin utilization: {margin_utilization:.2%}, Daily P&L: {daily_pnl_pct:.2%}")
 
     runs: list[dict] = []
     for spec in strategy_specs:

@@ -1,13 +1,29 @@
 {
   "version": 1,
   "trading_summary": {
-    "total_trades": 0,
+    "total_trades": 9,
     "winning_trades": 0,
     "losing_trades": 0,
     "total_pnl": 0,
     "avg_pnl_per_trade": 0,
     "win_rate": 0,
-    "daily_breakdown": []
+    "daily_breakdown": [
+      {
+        "date": "2026-02-21",
+        "trades": 1,
+        "pnl": 0.0
+      },
+      {
+        "date": "2026-02-20",
+        "trades": 2,
+        "pnl": 0.0
+      },
+      {
+        "date": "2026-02-19",
+        "trades": 6,
+        "pnl": 0.0
+      }
+    ]
   },
-  "exported_at": "2026-02-17T20:20:00.924777"
+  "exported_at": "2026-02-21T00:06:19.455826"
 }

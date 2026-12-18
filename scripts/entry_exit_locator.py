@@ -287,7 +287,7 @@ class EntryExitLocator:
         current_time = pd.Timestamp.now(tz=self.timezone)
         
         # Calculate P&L
-        is_long = entry_plan.direction in [TrendDirection.BULLISH, TrendDirection.STRONG_BULLISH] if entry_plan.pattern_signal else True
+        is_long = entry_plan.pattern_signal.direction in [TrendDirection.BULLISH, TrendDirection.STRONG_BULLISH] if entry_plan.pattern_signal else True
         
         if is_long:
             unrealized_pnl = (current_price - entry_plan.entry_price) * entry_plan.quantity
@@ -520,9 +520,16 @@ class EntryExitLocator:
     
     def _calculate_max_hold_time(self, current_time: datetime) -> int:
         """Calculate maximum hold time based on time of day"""
-        t = current_time.time()
+        from datetime import timezone
         
-        # Minutes until square off
+        # Convert pandas Timestamp to Python datetime if needed
+        if hasattr(current_time, 'to_pydatetime'):
+            current_time = current_time.to_pydatetime()
+        
+        # Ensure both times are timezone-naive for comparison
+        if current_time.tzinfo is not None:
+            current_time = current_time.replace(tzinfo=None)
+        
         square_off = datetime.combine(current_time.date(), self.SQUARE_OFF_TIME)
         minutes_to_square_off = int((square_off - current_time).total_seconds() / 60)
         
@@ -531,7 +538,11 @@ class EntryExitLocator:
     
     def _minutes_to_market_close(self, current_time: datetime) -> float:
         """Calculate minutes until market close"""
-        close_time = datetime.combine(current_time.date(), self.MARKET_CLOSE)
+        # Handle both timezone-aware and timezone-naive current_time
+        if current_time.tzinfo is not None:
+            close_time = datetime.combine(current_time.date(), self.MARKET_CLOSE, tzinfo=current_time.tzinfo)
+        else:
+            close_time = datetime.combine(current_time.date(), self.MARKET_CLOSE)
         delta = close_time - current_time
         return max(0, delta.total_seconds() / 60)
     

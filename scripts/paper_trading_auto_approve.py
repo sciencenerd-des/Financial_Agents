@@ -82,6 +82,9 @@ AUTO_APPROVAL_RULES = {
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
 # Note: TELEGRAM_CHAT_ID will be validated at runtime, not import time
 
+# API Key for gateway authentication
+API_KEY = os.getenv('API_KEY', 'fa-secure-api-key-change-in-production')
+
 
 class CircuitBreaker:
     """Simple circuit breaker to prevent hammering a failing service"""
@@ -169,24 +172,22 @@ class PaperTradingEngine:
     async def _send_telegram_notification(self, message: str) -> bool:
         """Send notification to Telegram"""
         try:
-            import aiohttp
-            
             bot_token = os.getenv('TELEGRAM_BOT_TOKEN')
             chat_id = os.getenv('TELEGRAM_CHAT_ID') or os.getenv('TELEGRAM_USER_ID')
-            
+
             if not bot_token or not chat_id:
                 return False
-            
+
             url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-            
-            async with aiohttp.ClientSession() as session:
-                async with session.post(url, json={
+
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(url, json={
                     "chat_id": chat_id,
                     "text": message,
                     "parse_mode": "Markdown"
-                }) as resp:
-                    return resp.status == 200
-                    
+                })
+                return resp.status_code == 200
+
         except Exception as e:
             self._log(f"   ⚠️ Telegram notification failed: {e}")
             return False
@@ -197,6 +198,7 @@ class PaperTradingEngine:
         Returns: (success, data_or_error)
         """
         timeout = httpx.Timeout(TIMEOUT_READ, connect=TIMEOUT_CONNECT)
+        headers = {"X-API-Key": API_KEY}
         
         for attempt in range(MAX_RETRIES):
             if not self.circuit_breaker.can_execute():
@@ -208,7 +210,7 @@ class PaperTradingEngine:
             try:
                 self._log(f"  HTTP GET {url} (attempt {attempt + 1}/{MAX_RETRIES})")
                 async with httpx.AsyncClient(timeout=timeout) as client:
-                    resp = await client.get(url)
+                    resp = await client.get(url, headers=headers)
                     resp.raise_for_status()
                     self.circuit_breaker.record_success()
                     return True, resp.json()
@@ -250,6 +252,7 @@ class PaperTradingEngine:
         Returns: (success, data_or_error)
         """
         timeout = httpx.Timeout(TIMEOUT_READ, connect=TIMEOUT_CONNECT)
+        headers = {"X-API-Key": API_KEY}
         
         for attempt in range(MAX_RETRIES):
             if not self.circuit_breaker.can_execute():
@@ -261,7 +264,7 @@ class PaperTradingEngine:
             try:
                 self._log(f"  HTTP POST {url} (attempt {attempt + 1}/{MAX_RETRIES})")
                 async with httpx.AsyncClient(timeout=timeout) as client:
-                    resp = await client.post(url, json=json_data)
+                    resp = await client.post(url, json=json_data, headers=headers)
                     resp.raise_for_status()
                     self.circuit_breaker.record_success()
                     return True, resp.json() if resp.content else {"status": "ok"}
@@ -403,21 +406,37 @@ class PaperTradingEngine:
         return True, " | ".join(checks), pattern_data
     
     async def approve_workflow(self, workflow_id: str, pattern_data: Optional[Dict] = None) -> Tuple[bool, str]:
-        """Approve a workflow for paper trading"""
-        url = f"{self.gateway_url}/v1/workflows/{workflow_id}/approve"
+        """Approve a workflow for paper trading
+        
+        CRITICAL FIX (BUG-01): Fetch approval_token from workflow record first,
+        then send correct payload matching WorkflowApproveRequest contract:
+        {approve: bool, approval_token: str, reason: Optional[str]}
+        """
+        # First, fetch the workflow to get the approval_token
+        workflow_url = f"{self.gateway_url}/v1/workflows/{workflow_id}"
+        success, workflow_data = await self._http_get_with_retry(workflow_url)
+        
+        if not success:
+            return False, f"Failed to fetch workflow: {workflow_data}"
+        
+        # Extract approval_token from workflow data
+        approval_token = workflow_data.get('approval_token') if isinstance(workflow_data, dict) else None
+        if not approval_token:
+            return False, "Workflow has no approval_token - may not be in AWAITING_APPROVAL state"
         
         # Build approval reason with pattern info if available
         base_reason = 'Auto-approved: Meets all criteria (confidence >= 90%, R:R >= 1.85)'
         if pattern_data:
             base_reason += f" | Pattern: {pattern_data['pattern_type']} (strength: {pattern_data['strength_score']})"
         
+        # CORRECT PAYLOAD matching WorkflowApproveRequest contract
         json_data = {
-            'approved_by': 'auto_approval_engine',
-            'reason': base_reason,
-            'mode': 'paper',
-            'pattern_data': pattern_data  # Include pattern data for logging
+            'approve': True,  # REQUIRED: bool
+            'approval_token': approval_token,  # REQUIRED: str (UUID from workflow)
+            'reason': base_reason  # OPTIONAL: str
         }
         
+        url = f"{self.gateway_url}/v1/workflows/{workflow_id}/approve"
         success, result = await self._http_post_with_retry(url, json_data)
         
         if success:

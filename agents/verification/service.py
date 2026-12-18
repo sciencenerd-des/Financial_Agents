@@ -14,6 +14,8 @@ from shared.contracts import (
     new_event,
 )
 from shared.messaging import MessageBus
+from agents.verification.audit_pipeline import AuditPipeline
+from agents.verification.stress_tester import StressTester
 
 
 class VerificationService:
@@ -21,41 +23,43 @@ class VerificationService:
         self._memory_store = memory_store
         self._bus = bus
         self._settings = settings
+        self._audit_pipeline = AuditPipeline(
+            max_net_delta=settings.max_net_delta,
+            max_margin_util=settings.max_margin_utilization,
+        )
+        self._stress_tester = StressTester()
 
     async def audit(self, request: VerificationAuditRequest) -> VerificationAuditResponse:
-        findings: list[str] = []
-        remediation: list[str] = []
-
         plan = request.trade_plan
-        plan_delta = sum((leg.delta or 0.0) * leg.quantity for leg in plan.legs)
-        projected_delta = request.portfolio_state.net_delta + plan_delta
+        plan_dict = plan.model_dump(mode="json")
+        portfolio_dict = {
+            "net_delta": request.portfolio_state.net_delta,
+            "margin_utilization": request.portfolio_state.margin_utilization,
+        }
+        audit_result = self._audit_pipeline.run_audit(plan_dict, portfolio_dict)
+        findings = audit_result.findings
+        remediation = audit_result.remediation
+        score = audit_result.overall_score
 
-        if not plan.legs:
-            findings.append("Trade plan has no legs")
-            remediation.append("Add at least one executable leg")
+        # --- Stress Testing ---
+        legs_raw = plan_dict.get("legs", [])
+        stress_report = self._stress_tester.run_scenarios(
+            legs=legs_raw,
+            spot=22000,  # would come from market data in production
+            iv=0.18,
+            tte=7 / 365,
+            max_loss=plan.max_loss,
+        )
+        if not stress_report.passes:
+            findings.append(f"Stress test critical: {stress_report.worst_scenario} PnL={stress_report.worst_case_pnl:.0f}")
+            remediation.append("Review position under adverse scenarios")
+            score = max(0, score - 0.15)
 
-        if plan.max_loss > plan.risk_budget:
-            findings.append("Max loss exceeds risk budget")
-            remediation.append("Reduce size or choose lower-risk structure")
-
-        if abs(projected_delta) > self._settings.max_net_delta:
-            findings.append("Projected net delta breaches portfolio limit")
-            remediation.append("Hedge delta or reduce quantity")
-
-        if request.portfolio_state.margin_utilization > self._settings.max_margin_utilization:
-            findings.append("Current margin utilization already above threshold")
-            remediation.append("Deleverage before adding position")
-
-        score = 1.0
-        score -= 0.25 * len(findings)
-        score = max(0.0, min(score, 1.0))
-
-        decision = AuditDecision.PASS
-        if findings:
-            if any("breaches" in finding or "exceeds" in finding for finding in findings):
-                decision = AuditDecision.FAIL
-            else:
-                decision = AuditDecision.WARN
+        # --- Decision ---
+        decision_map = {"pass": AuditDecision.PASS, "warn": AuditDecision.WARN, "fail": AuditDecision.FAIL}
+        decision = decision_map.get(audit_result.decision, AuditDecision.WARN)
+        if findings and decision == AuditDecision.PASS:
+            decision = AuditDecision.WARN
 
         audit = TradeAuditPayload(
             plan_id=plan.plan_id,

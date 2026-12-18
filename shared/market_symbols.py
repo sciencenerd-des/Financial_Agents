@@ -5,7 +5,7 @@ Tracks symbols from India, US, and European markets for comprehensive
 pre-market analysis and cross-market correlation studies.
 """
 
-from typing import Dict, List
+from typing import Dict, List, Optional
 from dataclasses import dataclass
 from enum import Enum
 

@@ -31,12 +31,12 @@ This audit identified **15 security findings** (including 3 critical, 5 high sev
 The `.env` file contains active, unencrypted API keys committed to the repository:
 
 ```bash
-ZAI_API_KEY=d66b75845b5b49e38f72dec858edeb9b.VyoJYUbWvMdjWDqV
-E2B_API_KEY=e2b_1ac18550cc2811588b707d1139c07b30ea3c634b
-MEM0_API_KEY=m0-AFO0dGkBQPhmr3mD5mp8qKGgQmX7m4zN8Y0C6Wko
-GROWW_API_KEY=eyJraWQiOiJaTUtjVXciLCJhbGciOiJFUzI1NiJ9...
-GROWW_API_SECRET='*_C8ux^jx@3zwfizLt7lo975tL4dxZvA'
-TELEGRAM_BOT_TOKEN=8598258268:AAEksk2RhggxV3EL6tlkngkRgomOyyUM0f8
+ZAI_API_KEY=<redacted>
+E2B_API_KEY=<redacted>
+MEM0_API_KEY=<redacted>
+GROWW_API_KEY=<redacted>
+GROWW_API_SECRET=<redacted>
+TELEGRAM_BOT_TOKEN=<redacted>
 ```
 
 **Impact:**
@@ -310,7 +310,7 @@ approval_token = generate_secure_token(32)
 Telegram token is hardcoded and sent over HTTPS (good), but there's no certificate validation enforcement:
 
 ```python
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8598258268:AAEksk2RhggxV3EL6tlkngkRgomOyyUM0f8")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "<redacted>")
 # Falls back to hardcoded token if env not set!
 ```
 

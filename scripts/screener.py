@@ -9,6 +9,7 @@ import os
 import sys
 import json
 import time
+import re
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 from dataclasses import asdict
@@ -33,9 +34,36 @@ from entry_exit_locator import EntryExitLocator, EntryPlan
 # Load environment variables
 load_dotenv()
 
+def _read_env_trimmed(name: str) -> Optional[str]:
+    """Read env var and normalize blank values to None."""
+    value = os.getenv(name)
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
+
+
+def _resolve_telegram_chat_target() -> Optional[str]:
+    """
+    Resolve Telegram target with explicit precedence:
+    1) TELEGRAM_CHAT_ID
+    2) TELEGRAM_USER_ID (legacy fallback)
+    """
+    return _read_env_trimmed("TELEGRAM_CHAT_ID") or _read_env_trimmed("TELEGRAM_USER_ID")
+
+
+def _strip_markdown_markers(text: str) -> str:
+    """Best-effort Markdown marker cleanup for Telegram plain-text fallback."""
+    cleaned = text.replace("**", "")
+    cleaned = re.sub(r"`([^`]*)`", r"\1", cleaned)
+    cleaned = re.sub(r"_([^_]*)_", r"\1", cleaned)
+    cleaned = re.sub(r"\[(.*?)\]\((.*?)\)", r"\1 (\2)", cleaned)
+    return cleaned.strip()
+
+
 # Telegram config (support both legacy TELEGRAM_USER_ID and TELEGRAM_CHAT_ID)
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_USER_ID")
+TELEGRAM_BOT_TOKEN = _read_env_trimmed("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_TARGET = _resolve_telegram_chat_target()
 
 # Symbols to scan - now using global market symbols
 from market_symbols import get_premarket_research_symbols, get_trading_symbols, MarketRegion
@@ -238,8 +266,12 @@ class PatternScreener:
                          entry: EntryPlan, final_scan: bool = False):
         """Send Telegram alert for pattern signal"""
         try:
-            if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-                print("  ⚠️ Telegram not configured (TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID) - alert not sent")
+            if not TELEGRAM_BOT_TOKEN:
+                print("  ⚠️ Telegram bot token missing (TELEGRAM_BOT_TOKEN) - alert not sent")
+                return
+
+            if not TELEGRAM_CHAT_TARGET:
+                print("  ⚠️ Telegram chat target missing (TELEGRAM_CHAT_ID/TELEGRAM_USER_ID) - alert not sent")
                 return
 
             url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
@@ -285,20 +317,26 @@ class PatternScreener:
 
 ⏰ Signal valid for {entry.validity_duration_minutes} minutes
 {f"⚠️ MARKET CLOSING SOON!" if final_scan else ""}
-"""
+""".strip()
             
             async with httpx.AsyncClient(timeout=8.0) as client:
-                payload = {
-                    "chat_id": TELEGRAM_CHAT_ID,
+                markdown_payload = {
+                    "chat_id": TELEGRAM_CHAT_TARGET,
                     "text": message,
                     "parse_mode": "Markdown"
                 }
-                resp = await client.post(url, json=payload)
+                resp = await client.post(url, json=markdown_payload)
 
-                # Markdown can fail with HTTP 400 on certain characters; retry as plain text
+                # Markdown can fail with HTTP 400 parse/entity issues; retry plain text.
                 if resp.status_code == 400:
-                    payload.pop("parse_mode", None)
-                    resp = await client.post(url, json=payload)
+                    fallback_payload = {
+                        "chat_id": TELEGRAM_CHAT_TARGET,
+                        "text": _strip_markdown_markers(message)
+                    }
+                    resp = await client.post(url, json=fallback_payload)
+                    if resp.status_code == 200:
+                        print(f"    ✅ Alert sent (plain text fallback) for {symbol} {signal.pattern.value}")
+                        return
 
                 if resp.status_code == 200:
                     print(f"    ✅ Alert sent for {symbol} {signal.pattern.value}")
