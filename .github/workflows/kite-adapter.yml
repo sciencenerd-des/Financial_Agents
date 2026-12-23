@@ -1,0 +1,36 @@
+name: Kite adapter (offline)
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'shared/adapters/kite_cli.py'
+      - 'tests/test_kite_cli.py'
+      - 'shared/__init__.py'
+      - 'shared/security.py'
+      - '.github/workflows/kite-adapter.yml'
+  pull_request:
+    paths:
+      - 'shared/adapters/kite_cli.py'
+      - 'tests/test_kite_cli.py'
+      - 'shared/__init__.py'
+      - 'shared/security.py'
+      - '.github/workflows/kite-adapter.yml'
+permissions:
+  contents: read
+jobs:
+  synthetic-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        python-version: ['3.11', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      # shared.__init__ imports the existing FastAPI security helpers.
+      - run: python -m pip install 'fastapi>=0.115.0'
+      - run: python -m unittest discover -s tests -p test_kite_cli.py -v
