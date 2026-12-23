@@ -35,6 +35,19 @@ To refresh token via SDK:
 python scripts/groww_refresh_token.py --api-key "$GROWW_API_KEY" --secret "$GROWW_API_SECRET"
 ```
 
+## Optional Zerodha Kite CLI (local, read-only)
+
+Retrieve a private one-shot market snapshot using the official Kite CLI,
+without changing Groww or connecting account data to the existing agent
+workflow:
+
+```bash
+python -m shared.adapters.kite_cli "NSE:NIFTY 50" "NSE:NIFTY BANK"
+```
+
+Authenticate manually in Kite first. See [setup, data quality and safety](docs/kite-cli-readonly.md).
+This is a quote-only adapter, not a trading API, option chain, or public market-data feed.
+
 ## Test
 
 ```bash
